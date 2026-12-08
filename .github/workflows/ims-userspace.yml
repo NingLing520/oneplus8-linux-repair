@@ -65,7 +65,7 @@ jobs:
           install -m 755 "${modem_binary[0]}" "$project/dist/ModemManager"
           install -m 755 "${voltd_binary[0]}" "$project/dist/81voltd"
           printf '%s\n' 'modemmanager=1.24.0-1+deb13u1' '81voltd=1.0.0-1' > "$project/dist/BUILD-INFO.txt"
-          git -C "$project" rev-parse HEAD >> "$project/dist/BUILD-INFO.txt"
+          printf '%s\n' "$GITHUB_SHA" >> "$project/dist/BUILD-INFO.txt"
           cd "$project/dist"
           sha256sum 81voltd ModemManager libmm-plugin-qcom-soc.so BUILD-INFO.txt > SHA256SUMS
           sha256sum -c SHA256SUMS
