@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 PAGE = 4096
 BOOT_PARTITION_BYTES = 96 * 1024 * 1024
 MAX_RAMDISK_BYTES = 256 * 1024 * 1024
-RELEASE = re.compile(r"6\.16\.7-op8-(baseline|repaired)")
+RELEASE = re.compile(r"6\.16\.7-op8-(baseline|repaired|x55)")
 NOVATEK_PANEL = "kernel/drivers/gpu/drm/panel/panel-novatek-nt36523.ko"
 ONEPLUS_PANEL = "kernel/drivers/gpu/drm/panel/panel-samsung-amb655uv01.ko"
 WIFI_FIRMWARE = frozenset({
@@ -24,6 +24,9 @@ WIFI_FIRMWARE = frozenset({
     "ath11k/QCA6390/hw2.0/m3.bin",
 })
 BLUETOOTH_FIRMWARE = frozenset({"qca/htbtfw20.tlv", "qca/htnv20.bin"})
+X55_SBL_PATH = "usr/lib/firmware/qcom/instantnoodle/sdx55m/sbl1.mbn"
+# Verified from the OnePlus 8 F.74 modem partition. Do not substitute the similarly named file in Debian.
+X55_SBL_SHA256 = "edd6d21e27302f88969ce00c78d66c042e06ff85b78e4609826655b5e4617d99"
 
 
 def unused_reference_module(path, dtb, built_in):
@@ -132,6 +135,25 @@ def inflate_ramdisk(compressed):
     return data
 
 
+def append_private_file(archive, path, payload, preserved, inode):
+    if path.as_posix() in preserved:
+        raise ValueError(f"Conflicting private initramfs entry: {path}")
+    for parent in reversed(path.parents):
+        name = parent.as_posix()
+        if name == ".":
+            continue
+        if name in preserved and preserved[name] != 0o040000:
+            raise ValueError(f"Private file parent path is not a directory: {name}")
+        if name not in preserved:
+            inode += 1
+            add_cpio(archive, name, inode, 0o040755)
+            preserved[name] = 0o040000
+    inode += 1
+    add_cpio(archive, path.as_posix(), inode, 0o100644, payload)
+    preserved[path.as_posix()] = 0o100000
+    return inode
+
+
 def append_wifi_firmware(archive, firmware_archive, preserved, inode):
     with tarfile.open(firmware_archive, "r:") as bundle:
         members = bundle.getmembers()
@@ -139,26 +161,28 @@ def append_wifi_firmware(archive, firmware_archive, preserved, inode):
         if len(paths) != len(members) or paths not in (WIFI_FIRMWARE, WIFI_FIRMWARE | BLUETOOTH_FIRMWARE):
             raise ValueError("Expected the QCA6390 firmware and, optionally, its Bluetooth firmware pair")
         for member in members:
+            if not member.isfile() or not 0 < member.size <= 8 * 1024 * 1024:
+                raise ValueError(f"Unexpected Wi-Fi firmware entry: {member.name}")
+            with bundle.extractfile(member) as stream:
+                payload = stream.read()
             path = PurePosixPath("usr/lib/firmware") / member.name
-            if not member.isfile() or not 0 < member.size <= 8 * 1024 * 1024 or str(path) in preserved:
-                raise ValueError(f"Unexpected or conflicting firmware entry: {member.name}")
-            for parent in reversed(path.parents):
-                name = parent.as_posix()
-                if name == ".":
-                    continue
-                if name in preserved and preserved[name] != 0o040000:
-                    raise ValueError(f"Firmware parent path is not a directory: {name}")
-                if name not in preserved:
-                    inode += 1
-                    add_cpio(archive, name, inode, 0o040755)
-                    preserved[name] = 0o040000
-            payload = bundle.extractfile(member).read()
-            inode += 1
-            add_cpio(archive, path.as_posix(), inode, 0o100644, payload)
+            inode = append_private_file(archive, path, payload, preserved, inode)
     return inode
 
 
-def replace_modules(compressed, module_archive, release, dtb, firmware_archive=None):
+def append_x55_trial(archive, sbl_path, preserved, inode):
+    if sbl_path.stat().st_size != 547_904:
+        raise ValueError("Unexpected length for the OnePlus F.74 SDX55 SBL")
+    payload = sbl_path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != X55_SBL_SHA256:
+        raise ValueError("SDX55 SBL does not match the OnePlus F.74 file")
+    option = b"options mhi_pci_generic instantnoodle_sdx55_firmware=1\n"
+    inode = append_private_file(archive, PurePosixPath(X55_SBL_PATH), payload, preserved, inode)
+    return append_private_file(archive, PurePosixPath("etc/modprobe.d/oneplus8-x55-trial.conf"),
+                               option, preserved, inode)
+
+
+def replace_modules(compressed, module_archive, release, dtb, firmware_archive=None, x55_sbl=None):
     import zstandard
 
     data = inflate_ramdisk(compressed)
@@ -223,8 +247,10 @@ def replace_modules(compressed, module_archive, release, dtb, firmware_archive=N
         raise ValueError("Candidate archive lacks release directory or kernel module indexes")
     if firmware_archive is not None:
         max_inode = append_wifi_firmware(archive, firmware_archive, preserved, max_inode)
-        if len(archive) > MAX_RAMDISK_BYTES:
-            raise ValueError("Candidate initramfs exceeds staging memory limit")
+    if x55_sbl is not None:
+        max_inode = append_x55_trial(archive, x55_sbl, preserved, max_inode)
+    if len(archive) > MAX_RAMDISK_BYTES:
+        raise ValueError("Candidate initramfs exceeds staging memory limit")
     add_cpio(archive, "TRAILER!!!", max_inode + 1)
     return gzip.compress(archive, compresslevel=6, mtime=0)
 
@@ -235,15 +261,19 @@ def main():
     parser.add_argument("artifact_directory", type=Path)
     parser.add_argument("output", type=Path, help="A new local candidate file, never a device path")
     parser.add_argument("--wifi-firmware", type=Path, help="Private tar archive of known-good QCA6390 firmware")
+    parser.add_argument("--x55-sbl", type=Path, help="Opt in to a RAM-only test using the exact local F.74 SDX55 SBL")
     args = parser.parse_args()
     if args.output.exists() or args.output.suffix != ".img":
         parser.error("Output must be a new local .img file")
     try:
         header, dtb, original_ramdisk, original_size = unpack_template(args.reference)
         release, kernel = verify_artifact(args.artifact_directory)
+        if (release.endswith("-x55") != (args.x55_sbl is not None)
+                or (args.x55_sbl is not None and args.wifi_firmware is None)):
+            raise ValueError("X55 test artifacts require the explicit local SBL and the verified Wi-Fi archive")
         kernel += dtb
         ramdisk = replace_modules(original_ramdisk, args.artifact_directory / "modules.tar.zst",
-                                  release, dtb, args.wifi_firmware)
+                                  release, dtb, args.wifi_firmware, args.x55_sbl)
         struct.pack_into("<I", header, 8, len(kernel))
         struct.pack_into("<I", header, 16, len(ramdisk))
         if any(header[576:608]):

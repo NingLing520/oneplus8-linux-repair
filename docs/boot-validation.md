@@ -23,3 +23,7 @@ GitHub Actions 的 QEMU 测试使用干净的测试 initramfs，覆盖软件功�
 制作带无线固件的本地候选时，给 `prepare_boot.py` 增加 `--wifi-firmware /path/to/wifi-firmware.tar`。归档必须来自设备已验证的固件目录，内含 `ath11k/QCA6390/hw2.0/{amss,board-2,m3}.bin`，以及可选的 `qca/htbtfw20.tlv`、`qca/htnv20.bin` 一对。工具校验归档路径、类型和冲突，只把这些文件加入 initramfs。内核、附加设备树和启动参数保持原样。归档和生成的启动镜像留在本机。
 
 加固件的候选通过 Fastboot 临时启动后，修补内核在约 11 秒内恢复无线 SSH，实际挂载的两套 BinderFS 可以各自创建 Binder 设备。系统堆节点可见；当前普通 SSH 账号没有直接分配 DMA-BUF 的权限。USB 模块与内核版本匹配，外设仍待真机接入测试。
+
+## 双槽持久启动验证
+
+确认原有 A/B 槽的 Linux 内核、启动命令行和有效设备树一致后，仅将通过真机试启动的修补内容写入 `boot_a`。TWRP 回读确认 A 槽写入内容完全匹配，`boot_b` 和两个独立 DTBO 分区仍与备份哈希匹配。正常重启的 SSH 报告 `6.16.7-op8-repaired` 与 `vbmeta_a`。设备原有的 `qbootctl -m` 服务执行成功。Wi-Fi、SSH、Docker 和 OpenClaw 已验证，B 槽保留原内核供回退。
