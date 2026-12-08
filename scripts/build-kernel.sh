@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 
-if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired)$ ]]; then
-    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired\n' "$0" >&2
+if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55)$ ]]; then
+    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55\n' "$0" >&2
     exit 2
 fi
 
@@ -14,6 +14,10 @@ artifact_dir=$(realpath -m "$3")
 variant=$4
 revision=$(<"$project_dir/source-commit.txt")
 test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+experiment="$project_dir/patches/experimental/0001-instantnoodle-sdx55-boot.patch"
+if [[ $variant == x55 ]]; then
+    git -C "$source_dir" apply --reverse --check "$experiment"
+fi
 mkdir -p "$build_dir" "$artifact_dir"
 
 export ARCH=arm64
@@ -48,6 +52,15 @@ python3 "$project_dir/scripts/check-config.py" \
     "$build_dir/repaired/.config" | tee "$artifact_dir/config-diff.txt"
 
 selected="$build_dir/$variant"
+if [[ $variant == x55 ]]; then
+    mkdir -p "$selected"
+    cp "$build_dir/repaired/.config" "$selected/.config"
+    "$source_dir/scripts/config" --file "$selected/.config" --set-str LOCALVERSION -op8-x55
+    make -C "$source_dir" O="$selected" olddefconfig
+    experiment_diff=$("$source_dir/scripts/diffconfig" "$build_dir/repaired/.config" "$selected/.config")
+    test "$experiment_diff" = ' LOCALVERSION "-op8-repaired" -> "-op8-x55"'
+    printf '%s\n' "$experiment_diff" | tee "$artifact_dir/x55-config-diff.txt"
+fi
 fdt=arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dtb
 make -C "$source_dir" O="$selected" -j"$(nproc)" prepare
 release=$(make -s -C "$source_dir" O="$selected" kernelrelease)
@@ -68,8 +81,10 @@ make -C "$source_dir" O="$selected" INSTALL_MOD_PATH="$module_dir" INSTALL_MOD_S
 depmod -b "$module_dir" "$release"
 module_tree="$module_dir/lib/modules/$release"
 test -s "$module_tree/modules.dep"
-if [[ $variant == repaired ]]; then
-    for module in uas r8152; do
+if [[ $variant != baseline ]]; then
+    checked_modules=(uas r8152)
+    if [[ $variant == x55 ]]; then checked_modules+=(mhi_pci_generic); fi
+    for module in "${checked_modules[@]}"; do
         vermagic=$(modinfo -b "$module_dir" -k "$release" -F vermagic "$module")
         [[ ${vermagic%% *} == "$release" ]] || {
             printf 'Unexpected vermagic for %s: %s\n' "$module" "$vermagic" >&2
@@ -87,8 +102,12 @@ zstd -qt "$artifact_dir/modules.tar.zst"
 {
     printf 'variant=%s\nsource_commit=%s\nkernel_release=%s\n' "$variant" "$revision" "$release"
     printf 'configuration_source=embedded Linux 6.16.7 IKCONFIG\n'
-    printf 'debug_symbols=disabled for both variants\n'
+    printf 'debug_symbols=disabled for all variants\n'
+    if [[ $variant == x55 ]]; then
+        printf 'experiment_patch_sha256=%s\n' "$(sha256sum "$experiment" | cut -d ' ' -f 1)"
+    fi
     "${CROSS_COMPILE}gcc" --version | sed -n '1p'
 } > "$artifact_dir/BUILD-INFO.txt"
-(cd "$artifact_dir" && sha256sum BUILD-INFO.txt Image.gz config-diff.txt kernel.config \
-    modules.tar.zst sm8250-oneplus-instantnoodle.dtb > SHA256SUMS && sha256sum -c SHA256SUMS)
+files=(BUILD-INFO.txt Image.gz config-diff.txt kernel.config modules.tar.zst sm8250-oneplus-instantnoodle.dtb)
+if [[ $variant == x55 ]]; then files+=(x55-config-diff.txt); fi
+(cd "$artifact_dir" && sha256sum "${files[@]}" > SHA256SUMS && sha256sum -c SHA256SUMS)

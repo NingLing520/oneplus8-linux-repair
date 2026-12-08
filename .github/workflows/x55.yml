@@ -1,12 +1,21 @@
 name: OnePlus 8 X55 experiment
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Compile check or complete isolated test artifacts
+        required: true
+        default: compile
+        type: choice
+        options: [compile, full]
 
 permissions:
   contents: read
 
 jobs:
   compile:
+    if: inputs.mode == 'compile'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container: debian:13-slim
@@ -47,3 +56,45 @@ jobs:
           make -C "$kernel" O="$output" -j"$(nproc)" drivers/bus/mhi/host/pci_generic.o
           test -s "$output/drivers/bus/mhi/host/pci_generic.o"
           aarch64-linux-gnu-readelf -h "$output/drivers/bus/mhi/host/pci_generic.o" | grep -F AArch64
+
+  full:
+    if: inputs.mode == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    container: debian:13-slim
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install ARM64 build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            bc binutils-aarch64-linux-gnu bison build-essential ca-certificates cpio \
+            device-tree-compiler file flex gcc-aarch64-linux-gnu git gzip kmod \
+            libelf-dev libssl-dev patch perl python3 rsync xz-utils zstd
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Fetch the pinned kernel source and apply only the experiment
+        run: |
+          set -eu
+          revision=$(<source-commit.txt)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          kernel="$RUNNER_TEMP/kernel"
+          git init "$kernel"
+          git -C "$kernel" fetch --no-tags --depth=1 \
+            https://github.com/Xo666/mainline-instantnoodle.git "$revision"
+          git -C "$kernel" checkout --detach FETCH_HEAD
+          test "$(git -C "$kernel" rev-parse HEAD)" = "$revision"
+          git -C "$kernel" apply --check "$PWD/patches/experimental/0001-instantnoodle-sdx55-boot.patch"
+          git -C "$kernel" apply "$PWD/patches/experimental/0001-instantnoodle-sdx55-boot.patch"
+      - name: Build the isolated X55 kernel and modules
+        run: bash scripts/build-kernel.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/build" "$PWD/dist" x55
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: oneplus8-6.16.7-x55-experimental
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
