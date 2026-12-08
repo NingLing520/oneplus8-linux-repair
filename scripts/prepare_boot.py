@@ -135,7 +135,7 @@ def inflate_ramdisk(compressed):
     return data
 
 
-def append_private_file(archive, path, payload, preserved, inode):
+def append_private_file(archive, path, payload, preserved, inode, mode=0o644):
     if path.as_posix() in preserved:
         raise ValueError(f"Conflicting private initramfs entry: {path}")
     for parent in reversed(path.parents):
@@ -149,7 +149,7 @@ def append_private_file(archive, path, payload, preserved, inode):
             add_cpio(archive, name, inode, 0o040755)
             preserved[name] = 0o040000
     inode += 1
-    add_cpio(archive, path.as_posix(), inode, 0o100644, payload)
+    add_cpio(archive, path.as_posix(), inode, 0o100000 | mode, payload)
     preserved[path.as_posix()] = 0o100000
     return inode
 
@@ -170,7 +170,7 @@ def append_wifi_firmware(archive, firmware_archive, preserved, inode):
     return inode
 
 
-def append_x55_trial(archive, sbl_path, preserved, inode):
+def append_x55_trial(archive, sbl_path, preserved, inode, deferred=False):
     if sbl_path.stat().st_size != 547_904:
         raise ValueError("Unexpected length for the OnePlus F.74 SDX55 SBL")
     payload = sbl_path.read_bytes()
@@ -178,11 +178,14 @@ def append_x55_trial(archive, sbl_path, preserved, inode):
         raise ValueError("SDX55 SBL does not match the OnePlus F.74 file")
     option = b"options mhi_pci_generic instantnoodle_sdx55_firmware=1\n"
     inode = append_private_file(archive, PurePosixPath(X55_SBL_PATH), payload, preserved, inode)
+    if deferred:
+        return inode
     return append_private_file(archive, PurePosixPath("etc/modprobe.d/oneplus8-x55-trial.conf"),
                                option, preserved, inode)
 
 
-def replace_modules(compressed, module_archive, release, dtb, firmware_archive=None, x55_sbl=None):
+def replace_modules(compressed, module_archive, release, dtb, firmware_archive=None, x55_sbl=None,
+                    x55_deferred=False):
     import zstandard
 
     data = inflate_ramdisk(compressed)
@@ -192,8 +195,13 @@ def replace_modules(compressed, module_archive, release, dtb, firmware_archive=N
     root = "usr/lib/modules"
     old_prefix = f"{root}/6.16.7"
     max_inode = 0
+    init_bottom_order = None
     for name, inode, raw in cpio_entries(data):
         max_inode = max(max_inode, inode)
+        if x55_deferred and name == "scripts/init-bottom/ORDER":
+            offset = align(110 + int(raw[94:102], 16), 4)
+            init_bottom_order = raw[offset:offset + int(raw[54:62], 16)]
+            continue
         if name == old_prefix or name.startswith(old_prefix + "/"):
             if name.endswith(".ko"):
                 old_module_paths.add(name.removeprefix(old_prefix + "/"))
@@ -248,7 +256,20 @@ def replace_modules(compressed, module_archive, release, dtb, firmware_archive=N
     if firmware_archive is not None:
         max_inode = append_wifi_firmware(archive, firmware_archive, preserved, max_inode)
     if x55_sbl is not None:
-        max_inode = append_x55_trial(archive, x55_sbl, preserved, max_inode)
+        max_inode = append_x55_trial(archive, x55_sbl, preserved, max_inode, x55_deferred)
+    if x55_deferred:
+        if init_bottom_order is None:
+            raise ValueError("Reference has no initramfs-tools init-bottom order")
+        trial = Path(__file__).with_name("x55-trial")
+        hook = PurePosixPath("scripts/init-bottom/oneplus8-x55")
+        max_inode = append_private_file(archive, hook, (trial / "init-bottom.sh").read_bytes(),
+                                        preserved, max_inode, mode=0o755)
+        order = init_bottom_order.rstrip(b"\n") + b'\n/scripts/init-bottom/oneplus8-x55 "$@"\n'
+        max_inode = append_private_file(archive, hook.with_name("ORDER"), order,
+                                        preserved, max_inode, mode=0o755)
+        for name in ("oneplus8-x55.service", "observe.sh"):
+            max_inode = append_private_file(archive, PurePosixPath("conf/oneplus8-x55") / name,
+                                            (trial / name).read_bytes(), preserved, max_inode)
     if len(archive) > MAX_RAMDISK_BYTES:
         raise ValueError("Candidate initramfs exceeds staging memory limit")
     add_cpio(archive, "TRAILER!!!", max_inode + 1)
@@ -262,6 +283,8 @@ def main():
     parser.add_argument("output", type=Path, help="A new local candidate file, never a device path")
     parser.add_argument("--wifi-firmware", type=Path, help="Private tar archive of known-good QCA6390 firmware")
     parser.add_argument("--x55-sbl", type=Path, help="Opt in to a RAM-only test using the exact local F.74 SDX55 SBL")
+    parser.add_argument("--x55-deferred", action="store_true",
+                        help="Load the modem driver after reaching Debian and capture persistent logs")
     args = parser.parse_args()
     if args.output.exists() or args.output.suffix != ".img":
         parser.error("Output must be a new local .img file")
@@ -271,9 +294,18 @@ def main():
         if (release.endswith("-x55") != (args.x55_sbl is not None)
                 or (args.x55_sbl is not None and args.wifi_firmware is None)):
             raise ValueError("X55 test artifacts require the explicit local SBL and the verified Wi-Fi archive")
+        if args.x55_deferred:
+            if args.x55_sbl is None:
+                raise ValueError("Deferred loading requires an X55 trial")
+            cmdline = header[64:576].split(b"\0", 1)[0]
+            if cmdline != b"root=/dev/sda24 rw console=tty0 loglevel=3" or any(header[608:1632]):
+                raise ValueError("Deferred loading requires the original OnePlus 8 Debian command line")
+            cmdline += (b" modprobe.blacklist=mhi_pci_generic"
+                        b" firmware_class.path=/run/oneplus8-x55/firmware")
+            header[64:576] = cmdline.ljust(512, b"\0")
         kernel += dtb
         ramdisk = replace_modules(original_ramdisk, args.artifact_directory / "modules.tar.zst",
-                                  release, dtb, args.wifi_firmware, args.x55_sbl)
+                                  release, dtb, args.wifi_firmware, args.x55_sbl, args.x55_deferred)
         struct.pack_into("<I", header, 8, len(kernel))
         struct.pack_into("<I", header, 16, len(ramdisk))
         if any(header[576:608]):

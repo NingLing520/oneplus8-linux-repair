@@ -1,0 +1,9 @@
+[Unit]
+Description=OnePlus 8 temporary X55 startup test
+After=NetworkManager.service ssh.service
+ConditionKernelCommandLine=modprobe.blacklist=mhi_pci_generic
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /run/oneplus8-x55/observe.sh
+LogsDirectory=oneplus8-x55
