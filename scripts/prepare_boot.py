@@ -29,6 +29,8 @@ X55_SBL_PATH = "usr/lib/firmware/qcom/instantnoodle/sdx55m/sbl1.mbn"
 X55_SBL_SHA256 = "edd6d21e27302f88969ce00c78d66c042e06ff85b78e4609826655b5e4617d99"
 # Device tree from the verified PCIe2 MBI-only OnePlus 8 boot test.
 X55_MSI_DTB_SHA256 = "03a5b5d672d9a5b2d20051941c75651dd770f72dc34acf366aa8362c2d03683a"
+# Same tree with only the two F.74 AP2MDM output pins described as GPIO hogs.
+X55_AP2MDM_DTB_SHA256 = "ed985ee5677f71a07c96bcb3ae5838ac6530826489d87e42645e65b4a333df46"
 
 
 def unused_reference_module(path, dtb, built_in):
@@ -287,8 +289,11 @@ def main():
     parser.add_argument("--x55-sbl", type=Path, help="Opt in to a RAM-only test using the exact local F.74 SDX55 SBL")
     parser.add_argument("--x55-deferred", action="store_true",
                         help="Load the modem driver after reaching Debian and capture persistent logs")
-    parser.add_argument("--x55-msi-dtb", type=Path,
-                        help="The exact OnePlus 8 DTB verified during the PCIe2 MSI-only test")
+    trees = parser.add_mutually_exclusive_group()
+    trees.add_argument("--x55-msi-dtb", type=Path,
+                       help="The exact OnePlus 8 DTB verified during the PCIe2 MSI-only test")
+    trees.add_argument("--x55-ap2mdm-dtb", type=Path,
+                       help="The PCIe2 MSI test DTB with both original AP-to-modem GPIOs defined")
     args = parser.parse_args()
     if args.output.exists() or args.output.suffix != ".img":
         parser.error("Output must be a new local .img file")
@@ -299,12 +304,14 @@ def main():
         if ((release.endswith("-x55") or sahara) != (args.x55_sbl is not None)
                 or (args.x55_sbl is not None and args.wifi_firmware is None)):
             raise ValueError("X55 test artifacts require the explicit local SBL and the verified Wi-Fi archive")
-        if sahara != (args.x55_msi_dtb is not None) or (sahara and not args.x55_deferred):
+        trial_dtb = args.x55_msi_dtb or args.x55_ap2mdm_dtb
+        if sahara != (trial_dtb is not None) or (sahara and not args.x55_deferred):
             raise ValueError("X55 Sahara requires deferred loading and the verified PCIe2 MSI device tree")
         if sahara:
-            dtb = args.x55_msi_dtb.read_bytes()
-            if hashlib.sha256(dtb).hexdigest() != X55_MSI_DTB_SHA256:
-                raise ValueError("PCIe2 MSI device tree does not match the verified OnePlus 8 trial")
+            dtb = trial_dtb.read_bytes()
+            expected = X55_AP2MDM_DTB_SHA256 if args.x55_ap2mdm_dtb else X55_MSI_DTB_SHA256
+            if hashlib.sha256(dtb).hexdigest() != expected:
+                raise ValueError("Device tree does not match the selected OnePlus 8 X55 trial")
         if args.x55_deferred:
             if args.x55_sbl is None:
                 raise ValueError("Deferred loading requires an X55 trial")
