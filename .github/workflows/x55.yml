@@ -8,7 +8,7 @@ on:
         required: true
         default: compile
         type: choice
-        options: [compile, full, sahara, runtime]
+        options: [compile, full, sahara, runtime, nv]
 
 permissions:
   contents: read
@@ -91,14 +91,14 @@ jobs:
           test "$(git -C "$kernel" rev-parse HEAD)" = "$revision"
           git -C "$kernel" apply --check "$PWD/patches/experimental/0001-instantnoodle-sdx55-boot.patch"
           git -C "$kernel" apply "$PWD/patches/experimental/0001-instantnoodle-sdx55-boot.patch"
-          if [ "$X55_MODE" = sahara ] || [ "$X55_MODE" = runtime ]; then
+          if [ "$X55_MODE" != full ]; then
             for patch in "$PWD"/patches/experimental/0002-instantnoodle-sdx55-sahara-profile.patch \
                          "$PWD"/patches/experimental/0003-instantnoodle-sdx55-sahara-loader.patch; do
               git -C "$kernel" apply --check "$patch"
               git -C "$kernel" apply "$patch"
             done
           fi
-          if [ "$X55_MODE" = runtime ]; then
+          if [ "$X55_MODE" = runtime ] || [ "$X55_MODE" = nv ]; then
             for patch in "$PWD"/patches/experimental/0004-instantnoodle-sdx55-ipcr-rings.patch \
                          "$PWD"/patches/experimental/0005-instantnoodle-sdx55-runtime-pm.patch; do
               git -C "$kernel" apply --check "$patch"
@@ -107,11 +107,11 @@ jobs:
           fi
       - name: Build the isolated X55 kernel and modules
         env:
-          X55_VARIANT: ${{ inputs.mode == 'runtime' && 'x55-sahara-runtime' || inputs.mode == 'sahara' && 'x55-sahara-efs' || 'x55' }}
+          X55_VARIANT: ${{ inputs.mode == 'nv' && 'x55-sahara-nv' || inputs.mode == 'runtime' && 'x55-sahara-runtime' || inputs.mode == 'sahara' && 'x55-sahara-efs' || 'x55' }}
         run: bash scripts/build-kernel.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/build" "$PWD/dist" "$X55_VARIANT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.mode == 'runtime' && 'oneplus8-6.16.7-x55-sahara-runtime-experimental' || inputs.mode == 'sahara' && 'oneplus8-6.16.7-x55-sahara-efs-experimental' || 'oneplus8-6.16.7-x55-experimental' }}
+          name: ${{ inputs.mode == 'nv' && 'oneplus8-6.16.7-x55-sahara-nv-experimental' || inputs.mode == 'runtime' && 'oneplus8-6.16.7-x55-sahara-runtime-experimental' || inputs.mode == 'sahara' && 'oneplus8-6.16.7-x55-sahara-efs-experimental' || 'oneplus8-6.16.7-x55-experimental' }}
           path: dist/
           if-no-files-found: error
           compression-level: 0

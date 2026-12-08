@@ -141,7 +141,7 @@ index 0000000..80e851b
 +static const char * const sdx55_efs[] = {
 +	[16] = "mdm1m9kefs1",
 +	[17] = "mdm1m9kefs2",
-+	[20] = "mdm1m9kefs3",
++	[20] = "mdm1oemnvbktmp",
 +};
 +static struct file *sdx55_efs_files[ARRAY_SIZE(sdx55_efs)];
 +

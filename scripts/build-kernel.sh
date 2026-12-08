@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 
-if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55|x55-sahara(-hello|-resume|-efs|-runtime)?)$ ]]; then
-    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55|x55-sahara-efs|x55-sahara-runtime\n' "$0" >&2
+if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55|x55-sahara(-hello|-resume|-efs|-runtime|-nv)?)$ ]]; then
+    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55|x55-sahara-efs|x55-sahara-runtime|x55-sahara-nv\n' "$0" >&2
     exit 2
 fi
 
@@ -24,7 +24,7 @@ if [[ $variant == x55-sahara* ]]; then
         "$project_dir/patches/experimental/0002-instantnoodle-sdx55-sahara-profile.patch"
         "$project_dir/patches/experimental/0003-instantnoodle-sdx55-sahara-loader.patch"
     )
-    if [[ $variant == x55-sahara-runtime ]]; then
+    if [[ $variant == x55-sahara-runtime || $variant == x55-sahara-nv ]]; then
         experiment_patches+=(
             "$project_dir/patches/experimental/0004-instantnoodle-sdx55-ipcr-rings.patch"
             "$project_dir/patches/experimental/0005-instantnoodle-sdx55-runtime-pm.patch"
