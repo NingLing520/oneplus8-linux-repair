@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+
+if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired)$ ]]; then
+    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired\n' "$0" >&2
+    exit 2
+fi
+
+project_dir=$(cd "$(dirname "$0")/.." && pwd)
+source_dir=$(realpath "$1")
+build_dir=$(realpath -m "$2")
+artifact_dir=$(realpath -m "$3")
+variant=$4
+revision=$(<"$project_dir/source-commit.txt")
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+mkdir -p "$build_dir" "$artifact_dir"
+
+export ARCH=arm64
+export CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+export KBUILD_BUILD_USER=kernel-ci
+export KBUILD_BUILD_HOST=oneplus8
+export KBUILD_BUILD_VERSION=1
+export KBUILD_BUILD_TIMESTAMP
+KBUILD_BUILD_TIMESTAMP=$(git -C "$source_dir" show -s --format=%cD "$revision")
+export LC_ALL=C
+
+# Use the same toolchain and debug-info settings for both sides of the comparison.
+for side in baseline repaired; do
+    config_dir="$build_dir/$side"
+    mkdir -p "$config_dir"
+    cp "$project_dir/configs/linux-6.16.7-baseline.config" "$config_dir/.config"
+    if [[ $side == repaired ]]; then
+        patch --batch --forward --directory "$config_dir" -p1 \
+            < "$project_dir/patches/0001-binderfs-dmabuf-usb.patch"
+    fi
+    "$source_dir/scripts/config" --file "$config_dir/.config" \
+        --enable DEBUG_INFO_NONE --disable LOCALVERSION_AUTO \
+        --set-str LOCALVERSION "-op8-$side"
+    make -C "$source_dir" O="$config_dir" olddefconfig
+done
+
+python3 "$project_dir/scripts/check-config.py" \
+    "$build_dir/baseline/.config" "$build_dir/repaired/.config"
+"$source_dir/scripts/diffconfig" "$build_dir/baseline/.config" \
+    "$build_dir/repaired/.config" | tee "$artifact_dir/config-diff.txt"
+
+selected="$build_dir/$variant"
+fdt=arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dtb
+make -C "$source_dir" O="$selected" -j"$(nproc)" Image Image.gz qcom/sm8250-oneplus-instantnoodle.dtb
+test -s "$selected/arch/arm64/boot/Image"
+test -s "$selected/$fdt"
+gzip -t "$selected/arch/arm64/boot/Image.gz"
+fdtget -t s "$selected/$fdt" / compatible | grep -qw oneplus,instantnoodle
+make -C "$source_dir" O="$selected" -j"$(nproc)" modules
+release=$(make -s -C "$source_dir" O="$selected" kernelrelease)
+[[ $release == "6.16.7-op8-$variant" ]]
+
+module_dir="$build_dir/module-install"
+make -C "$source_dir" O="$selected" INSTALL_MOD_PATH="$module_dir" INSTALL_MOD_STRIP=1 modules_install
+depmod -b "$module_dir" "$release"
+module_tree="$module_dir/lib/modules/$release"
+test -s "$module_tree/modules.dep"
+if [[ $variant == repaired ]]; then
+    for module in uas r8152; do
+        modinfo -b "$module_dir" -k "$release" "$module" >/dev/null
+    done
+fi
+# The Kbuild-created build/source symlinks point to job-local folders.
+find "$module_tree" -maxdepth 1 -type l \( -name build -o -name source \) -exec unlink {} \;
+
+cp "$selected/arch/arm64/boot/Image.gz" "$selected/$fdt" "$artifact_dir/"
+cp "$selected/.config" "$artifact_dir/kernel.config"
+tar -C "$module_dir" -cf - lib/modules | zstd -q -T0 -o "$artifact_dir/modules.tar.zst"
+zstd -qt "$artifact_dir/modules.tar.zst"
+{
+    printf 'variant=%s\nsource_commit=%s\nkernel_release=%s\n' "$variant" "$revision" "$release"
+    printf 'configuration_source=embedded Linux 6.16.7 IKCONFIG\n'
+    printf 'debug_symbols=disabled for both variants\n'
+    "${CROSS_COMPILE}gcc" --version | sed -n '1p'
+} > "$artifact_dir/BUILD-INFO.txt"
+(cd "$artifact_dir" && sha256sum BUILD-INFO.txt Image.gz config-diff.txt kernel.config \
+    modules.tar.zst sm8250-oneplus-instantnoodle.dtb > SHA256SUMS && sha256sum -c SHA256SUMS)
