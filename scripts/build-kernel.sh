@@ -18,6 +18,8 @@ mkdir -p "$build_dir" "$artifact_dir"
 
 export ARCH=arm64
 export CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+# Prevent a shallow checkout from appending an implicit "+" to kernelrelease.
+export LOCALVERSION=
 export KBUILD_BUILD_USER=kernel-ci
 export KBUILD_BUILD_HOST=oneplus8
 export KBUILD_BUILD_VERSION=1
@@ -47,14 +49,21 @@ python3 "$project_dir/scripts/check-config.py" \
 
 selected="$build_dir/$variant"
 fdt=arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dtb
+make -C "$source_dir" O="$selected" -j"$(nproc)" prepare
+release=$(make -s -C "$source_dir" O="$selected" kernelrelease)
+if [[ $release != "6.16.7-op8-$variant" ]]; then
+    printf 'Expected release 6.16.7-op8-%s; got %s
+' "$variant" "$release" >&2
+    exit 1
+fi
+printf 'Verified release: %s
+' "$release"
 make -C "$source_dir" O="$selected" -j"$(nproc)" Image Image.gz qcom/sm8250-oneplus-instantnoodle.dtb
 test -s "$selected/arch/arm64/boot/Image"
 test -s "$selected/$fdt"
 gzip -t "$selected/arch/arm64/boot/Image.gz"
 fdtget -t s "$selected/$fdt" / compatible | grep -qw oneplus,instantnoodle
 make -C "$source_dir" O="$selected" -j"$(nproc)" modules
-release=$(make -s -C "$source_dir" O="$selected" kernelrelease)
-[[ $release == "6.16.7-op8-$variant" ]]
 
 module_dir="$build_dir/module-install"
 make -C "$source_dir" O="$selected" INSTALL_MOD_PATH="$module_dir" INSTALL_MOD_STRIP=1 modules_install
@@ -63,7 +72,12 @@ module_tree="$module_dir/lib/modules/$release"
 test -s "$module_tree/modules.dep"
 if [[ $variant == repaired ]]; then
     for module in uas r8152; do
-        modinfo -b "$module_dir" -k "$release" "$module" >/dev/null
+        vermagic=$(modinfo -b "$module_dir" -k "$release" -F vermagic "$module")
+        [[ ${vermagic%% *} == "$release" ]] || {
+            printf 'Unexpected vermagic for %s: %s
+' "$module" "$vermagic" >&2
+            exit 1
+        }
     done
 fi
 # The Kbuild-created build/source symlinks point to job-local folders.
