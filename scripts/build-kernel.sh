@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 
-if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55|x55-sahara(-hello|-resume|-efs)?)$ ]]; then
-    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55|x55-sahara-efs\n' "$0" >&2
+if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55|x55-sahara(-hello|-resume|-efs|-runtime)?)$ ]]; then
+    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55|x55-sahara-efs|x55-sahara-runtime\n' "$0" >&2
     exit 2
 fi
 
@@ -24,9 +24,15 @@ if [[ $variant == x55-sahara* ]]; then
         "$project_dir/patches/experimental/0002-instantnoodle-sdx55-sahara-profile.patch"
         "$project_dir/patches/experimental/0003-instantnoodle-sdx55-sahara-loader.patch"
     )
-    # The profile changes context added by the bootstrap patch. Check the two
-    # final patches here, after the workflow applied all three in order.
-    for patch_file in "${experiment_patches[@]:1}"; do
+    if [[ $variant == x55-sahara-runtime ]]; then
+        experiment_patches+=("$project_dir/patches/experimental/0004-instantnoodle-sdx55-ipcr-rings.patch")
+        # The fourth patch modifies the profile; the workflow checked the
+        # original profile before applying it.
+        first_check=2
+    else
+        first_check=1
+    fi
+    for patch_file in "${experiment_patches[@]:first_check}"; do
         git -C "$source_dir" apply --reverse --check "$patch_file"
     done
 elif [[ $variant == x55 ]]; then
