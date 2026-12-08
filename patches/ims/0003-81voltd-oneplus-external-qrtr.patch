@@ -1,0 +1,22 @@
+diff --git a/qvd-modem.c b/qvd-modem.c
+index 7b8f4ca..e477912 100644
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -106,7 +106,7 @@ static void on_object_added(QVDConnection *conn,
+ 
+ 	for (i = 0; i < n_ports; i++) {
+ 		if (ports[i].type == MM_MODEM_PORT_TYPE_QMI
+-		 && !strcmp(ports[i].name, "qrtr0")) {
++		 && !strcmp(ports[i].name, "qrtr3")) {
+ 			is_qrtr = TRUE;
+ 			break;
+ 		}
+@@ -134,7 +134,7 @@ static void find_modem(gpointer memb, gpointer data)
+ 
+ 	for (i = 0; i < n_ports; i++) {
+ 		if (ports[i].type == MM_MODEM_PORT_TYPE_QMI
+-		 && !strcmp(ports[i].name, "qrtr0")) {
++		 && !strcmp(ports[i].name, "qrtr3")) {
+ 			is_qrtr = TRUE;
+ 			break;
+ 		}

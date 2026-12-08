@@ -1,0 +1,76 @@
+name: OnePlus 8 Debian IMS components
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    container: debian:13-slim
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install authenticated Debian source and build tools
+        run: |
+          set -eu
+          sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates dpkg-dev git
+          apt-get build-dep -y modemmanager 81voltd
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the temporary ARM64 modem stack
+        run: |
+          set -euo pipefail
+          project=$PWD
+          build="$RUNNER_TEMP/ims-userspace"
+          mkdir -p "$build" "$project/dist"
+          cd "$build"
+          apt-get source 'modemmanager=1.24.0-1+deb13u1' '81voltd=1.0.0-1'
+          export DEB_BUILD_OPTIONS="nocheck parallel=$(nproc)"
+          (
+            cd modemmanager-1.24.0
+            for patch in "$project"/patches/ims/000[12]-modemmanager-*.patch; do
+              git apply --check "$patch"
+              git apply "$patch"
+            done
+            dpkg-buildpackage -b -us -uc
+          )
+          (
+            cd 81voltd-1.0.0
+            patch="$project/patches/ims/0003-81voltd-oneplus-external-qrtr.patch"
+            git apply --check "$patch"
+            git apply "$patch"
+            dpkg-buildpackage -b -us -uc
+          )
+          modem=modemmanager_1.24.0-1+deb13u1_arm64.deb
+          voltd=81voltd_1.0.0-1_arm64.deb
+          for package in "$modem" "$voltd"; do
+            test "$(dpkg-deb --field "$package" Architecture)" = arm64
+            dpkg-deb -x "$package" package-files
+          done
+          mapfile -t plugin < <(find package-files -type f -name 'libmm-plugin-qcom-soc.so')
+          mapfile -t modem_binary < <(find package-files -type f -name 'ModemManager')
+          mapfile -t voltd_binary < <(find package-files -type f -name '81voltd')
+          test "${#plugin[@]}" = 1
+          test "${#modem_binary[@]}" = 1
+          test "${#voltd_binary[@]}" = 1
+          install -m 755 "${plugin[0]}" "$project/dist/libmm-plugin-qcom-soc.so"
+          install -m 755 "${modem_binary[0]}" "$project/dist/ModemManager"
+          install -m 755 "${voltd_binary[0]}" "$project/dist/81voltd"
+          printf '%s\n' 'modemmanager=1.24.0-1+deb13u1' '81voltd=1.0.0-1' > "$project/dist/BUILD-INFO.txt"
+          git -C "$project" rev-parse HEAD >> "$project/dist/BUILD-INFO.txt"
+          cd "$project/dist"
+          sha256sum 81voltd ModemManager libmm-plugin-qcom-soc.so BUILD-INFO.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: oneplus8-debian13-arm64-ims
+          path: dist/
+          if-no-files-found: error
