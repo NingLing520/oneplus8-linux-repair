@@ -33,7 +33,7 @@ new file mode 100644
 index 0000000..80e851b
 --- /dev/null
 +++ b/drivers/bus/mhi/host/oneplus_x55_sahara.c
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,600 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * OnePlus 8 SDX55 Sahara firmware loader.
@@ -159,6 +159,8 @@ index 0000000..80e851b
 +	atomic_t tx_batch;
 +	atomic_t tx_error;
 +	bool read_in_progress;
++	bool transport_failed;
++	bool stopping;
 +	bool tx_waiting;
 +};
 +
@@ -262,8 +264,11 @@ index 0000000..80e851b
 +	ctx->read_in_progress = false;
 +	ctx->read_remaining = 0;
 +	atomic_set(&ctx->tx_batch, 0);
-+	if (error)
++	if (error) {
++		/* Submitted DMA buffers may still be in use. Do not reuse them. */
++		ctx->transport_failed = true;
 +		sahara_release_firmware(ctx);
++	}
 +}
 +
 +static void sahara_send_read_batch(struct work_struct *work)
@@ -272,6 +277,8 @@ index 0000000..80e851b
 +	int available, batch, i, ret;
 +
 +	mutex_lock(&ctx->lock);
++	if (READ_ONCE(ctx->stopping) || ctx->transport_failed)
++		goto unlock;
 +	ret = atomic_xchg(&ctx->tx_error, 0);
 +	if (ret) {
 +		sahara_finish_read(ctx, ret);
@@ -358,6 +365,14 @@ index 0000000..80e851b
 +	int ret = 0;
 +
 +	mutex_lock(&ctx->lock);
++	if (READ_ONCE(ctx->stopping) || ctx->transport_failed)
++		goto unlock_rx;
++	/* The reply can arrive before queued TX work runs on another CPU. */
++	if (ctx->read_in_progress && ctx->tx_waiting && !ctx->read_remaining &&
++	    !atomic_read(&ctx->tx_batch) && !atomic_read(&ctx->tx_error)) {
++		ctx->tx_waiting = false;
++		sahara_finish_read(ctx, 0);
++	}
 +	if (ctx->rx_len < sizeof(*header)) {
 +		dev_err(&ctx->mhi_dev->dev, "short Sahara packet: %zu bytes\n", ctx->rx_len);
 +		goto requeue;
@@ -466,11 +481,17 @@ index 0000000..80e851b
 +		dev_err(&ctx->mhi_dev->dev, "Sahara command %u failed: %d\n", command, ret);
 +
 +requeue:
++	if (READ_ONCE(ctx->stopping) || ctx->transport_failed)
++		goto unlock_rx;
 +	mutex_unlock(&ctx->lock);
 +	ret = mhi_queue_buf(ctx->mhi_dev, DMA_FROM_DEVICE, ctx->rx_buf,
 +			    SAHARA_PACKET_MAX_SIZE, MHI_EOT);
 +	if (ret)
 +		dev_err(&ctx->mhi_dev->dev, "Sahara receive requeue failed: %d\n", ret);
++	return;
++
++unlock_rx:
++	mutex_unlock(&ctx->lock);
 +}
 +
 +static int sahara_probe(struct mhi_device *mhi_dev,
@@ -480,7 +501,8 @@ index 0000000..80e851b
 +	struct pci_dev *pdev;
 +	int ret, i;
 +
-+	if (!of_machine_is_compatible("oneplus,instantnoodle"))
++	if (!of_machine_is_compatible("oneplus,instantnoodle") ||
++	    !dev_is_pci(mhi_dev->mhi_cntrl->cntrl_dev))
 +		return -ENODEV;
 +	pdev = to_pci_dev(mhi_dev->mhi_cntrl->cntrl_dev);
 +	if (pdev->vendor != 0x17cb || pdev->device != 0x0306 ||
@@ -530,7 +552,11 @@ index 0000000..80e851b
 +{
 +	struct sahara_context *ctx = dev_get_drvdata(&mhi_dev->dev);
 +
++	WRITE_ONCE(ctx->stopping, true);
++	cancel_work_sync(&ctx->rx_work);
++	cancel_work_sync(&ctx->tx_work);
 +	mhi_unprepare_from_transfer(mhi_dev);
++	/* Drain callbacks that raced with the stopping flag before unprepare. */
 +	cancel_work_sync(&ctx->rx_work);
 +	cancel_work_sync(&ctx->tx_work);
 +	sahara_release_firmware(ctx);
@@ -543,6 +569,8 @@ index 0000000..80e851b
 +	bool data_buffer = false;
 +	int i;
 +
++	if (READ_ONCE(ctx->stopping))
++		return;
 +	for (i = 0; i < SAHARA_CONTROL_BUFFERS; i++) {
 +		if (result->buf_addr == ctx->control_buf[i]) {
 +			atomic_set(&ctx->control_busy[i], 0);
@@ -575,6 +603,8 @@ index 0000000..80e851b
 +{
 +	struct sahara_context *ctx = dev_get_drvdata(&mhi_dev->dev);
 +
++	if (READ_ONCE(ctx->stopping))
++		return;
 +	if (result->transaction_status) {
 +		dev_err(&mhi_dev->dev, "Sahara receive failed: %d\n",
 +			result->transaction_status);
