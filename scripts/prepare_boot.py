@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 PAGE = 4096
 BOOT_PARTITION_BYTES = 96 * 1024 * 1024
 MAX_RAMDISK_BYTES = 256 * 1024 * 1024
-RELEASE = re.compile(r"6\.16\.7-op8-(baseline|repaired|x55|x55-sahara(?:-hello)?)")
+RELEASE = re.compile(r"6\.16\.7-op8-(baseline|repaired|x55|x55-sahara(?:-hello|-resume)?)")
 NOVATEK_PANEL = "kernel/drivers/gpu/drm/panel/panel-novatek-nt36523.ko"
 ONEPLUS_PANEL = "kernel/drivers/gpu/drm/panel/panel-samsung-amb655uv01.ko"
 WIFI_FIRMWARE = frozenset({
@@ -300,7 +300,7 @@ def main():
     try:
         header, dtb, original_ramdisk, original_size = unpack_template(args.reference)
         release, kernel = verify_artifact(args.artifact_directory)
-        sahara = release.endswith(("-x55-sahara", "-x55-sahara-hello"))
+        sahara = release.startswith("6.16.7-op8-x55-sahara")
         if ((release.endswith("-x55") or sahara) != (args.x55_sbl is not None)
                 or (args.x55_sbl is not None and args.wifi_firmware is None)):
             raise ValueError("X55 test artifacts require the explicit local SBL and the verified Wi-Fi archive")

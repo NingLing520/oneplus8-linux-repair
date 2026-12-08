@@ -4,7 +4,7 @@ set -eu
 
 release=$(uname -r)
 case "$release" in
-    6.16.7-op8-x55|6.16.7-op8-x55-sahara|6.16.7-op8-x55-sahara-hello) ;;
+    6.16.7-op8-x55|6.16.7-op8-x55-sahara|6.16.7-op8-x55-sahara-hello|6.16.7-op8-x55-sahara-resume) ;;
     *) exit 1 ;;
 esac
 tr '\000' '\n' </proc/device-tree/compatible | grep -qx 'oneplus,instantnoodle' || exit 1

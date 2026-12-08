@@ -33,7 +33,7 @@ new file mode 100644
 index 0000000..80e851b
 --- /dev/null
 +++ b/drivers/bus/mhi/host/oneplus_x55_sahara.c
-@@ -0,0 +1,623 @@
+@@ -0,0 +1,658 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * OnePlus 8 SDX55 Sahara firmware loader.
@@ -60,6 +60,8 @@ index 0000000..80e851b
 +#define SAHARA_END_OF_IMAGE_CMD		4
 +#define SAHARA_DONE_CMD			5
 +#define SAHARA_DONE_RESP_CMD		6
++#define SAHARA_CMD_READY		0x0b
++#define SAHARA_SWITCH_MODE_CMD		0x0c
 +#define SAHARA_READ_DATA64_CMD		0x12
 +
 +#define SAHARA_HELLO_LENGTH		0x30
@@ -68,15 +70,17 @@ index 0000000..80e851b
 +#define SAHARA_END_OF_IMAGE_LENGTH	0x10
 +#define SAHARA_DONE_LENGTH		0x08
 +#define SAHARA_DONE_RESP_LENGTH	0x0c
++#define SAHARA_CMD_READY_LENGTH		8
++#define SAHARA_SWITCH_MODE_LENGTH	12
 +#define SAHARA_CONTROL_BUFFERS	2
 +#define SAHARA_PACKET_MAX_SIZE		0xffffU
-+#define SAHARA_TRANSFER_MAX_SIZE	0x800000U
 +#define SAHARA_TX_BATCH_BUFFERS		8
 +#define SAHARA_NO_ACTIVE_IMAGE		U32_MAX
 +#define SAHARA_VERSION			2
 +#define SAHARA_MIN_VERSION		1
 +#define SAHARA_MODE_IMAGE_TX_PENDING	0
 +#define SAHARA_MODE_IMAGE_TX_COMPLETE	1
++#define SAHARA_MODE_COMMAND		3
 +
 +struct sahara_header {
 +	__le32 cmd;
@@ -162,6 +166,8 @@ index 0000000..80e851b
 +	bool read_in_progress;
 +	bool transport_failed;
 +	bool image_session;
++	bool waiting_for_command_ready;
++	bool requested_image_mode;
 +	bool stopping;
 +	bool tx_waiting;
 +};
@@ -197,6 +203,8 @@ index 0000000..80e851b
 +		return ret;
 +	}
 +	ctx->active_image_id = image_id;
++	dev_info_ratelimited(&ctx->mhi_dev->dev, "Sahara image %u opened (%zu bytes)\n",
++			     image_id, ctx->firmware->size);
 +
 +	return 0;
 +}
@@ -246,7 +254,7 @@ index 0000000..80e851b
 +	response->header.cmd = cpu_to_le32(SAHARA_HELLO_RESP_CMD);
 +	response->header.length = cpu_to_le32(sizeof(*response));
 +	response->version = cpu_to_le32(version);
-+	response->version_compat = cpu_to_le32(SAHARA_MIN_VERSION);
++	response->version_compat = cpu_to_le32(version);
 +	response->status = 0;
 +	response->mode = cpu_to_le32(mode);
 +	ret = mhi_queue_buf(ctx->mhi_dev, DMA_TO_DEVICE, response,
@@ -337,7 +345,7 @@ index 0000000..80e851b
 +	u64 end;
 +	int ret;
 +
-+	if (ctx->read_in_progress || !length || length > SAHARA_TRANSFER_MAX_SIZE ||
++	if (ctx->read_in_progress || !length ||
 +	    check_add_overflow(offset, length, &end)) {
 +		dev_err(&ctx->mhi_dev->dev, "firmware image %u read rejected: %d\n", image_id, -EINVAL);
 +		return -EINVAL;
@@ -387,7 +395,8 @@ index 0000000..80e851b
 +		goto requeue;
 +	}
 +
-+	if (!ctx->image_session && command != SAHARA_HELLO_CMD) {
++	if (!ctx->image_session && command != SAHARA_HELLO_CMD &&
++	    command != SAHARA_CMD_READY) {
 +		dev_warn_ratelimited(&ctx->mhi_dev->dev,
 +				     "Sahara command %u outside image session\n", command);
 +		goto requeue;
@@ -415,17 +424,41 @@ index 0000000..80e851b
 +			break;
 +		}
 +		ctx->image_session = false;
++		ctx->waiting_for_command_ready = false;
 +		agreed_version = min_t(u32, version, SAHARA_VERSION);
-+		if (mode > SAHARA_MODE_IMAGE_TX_COMPLETE ||
-+		    agreed_version < SAHARA_MIN_VERSION ||
-+		    compatible > agreed_version) {
++		if (agreed_version < SAHARA_MIN_VERSION || compatible > agreed_version) {
 +			ret = -EPROTONOSUPPORT;
 +			break;
 +		}
++		if (mode == SAHARA_MODE_COMMAND && !ctx->requested_image_mode) {
++			sahara_release_firmware(ctx);
++			ret = sahara_queue_hello(ctx, agreed_version, mode);
++			ctx->waiting_for_command_ready = !ret;
++			break;
++		}
++		if (mode > SAHARA_MODE_IMAGE_TX_COMPLETE) {
++			ret = -EPROTONOSUPPORT;
++			break;
++		}
++		sahara_release_firmware(ctx);
 +		ret = sahara_queue_hello(ctx, agreed_version, mode);
 +		ctx->image_session = !ret;
 +		break;
 +	}
++	case SAHARA_CMD_READY:
++		if (!ctx->waiting_for_command_ready ||
++		    packet_len != SAHARA_CMD_READY_LENGTH) {
++			ret = -EPROTO;
++			break;
++		}
++		ctx->waiting_for_command_ready = false;
++		/* A zero mode field selects normal image transfer. */
++		ret = sahara_queue_control(ctx, SAHARA_SWITCH_MODE_CMD,
++					   SAHARA_SWITCH_MODE_LENGTH);
++		ctx->requested_image_mode = !ret;
++		if (!ret)
++			dev_info(&ctx->mhi_dev->dev, "Sahara requested normal image transfer\n");
++		break;
 +	case SAHARA_READ_DATA_CMD: {
 +		struct sahara_read_data *request = ctx->rx_buf;
 +
@@ -480,6 +513,8 @@ index 0000000..80e851b
 +			break;
 +		}
 +		sahara_release_firmware(ctx);
++		dev_info_ratelimited(&ctx->mhi_dev->dev, "Sahara image %u accepted by target\n",
++				     image_id);
 +		ret = sahara_queue_control(ctx, SAHARA_DONE_CMD, SAHARA_DONE_LENGTH);
 +		break;
 +	}
