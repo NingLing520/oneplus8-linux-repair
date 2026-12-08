@@ -27,3 +27,5 @@ GitHub Actions 的 QEMU 测试使用干净的测试 initramfs，覆盖软件功�
 ## 双槽持久启动验证
 
 确认原有 A/B 槽的 Linux 内核、启动命令行和有效设备树一致后，仅将通过真机试启动的修补内容写入 `boot_a`。TWRP 回读确认 A 槽写入内容完全匹配，`boot_b` 和两个独立 DTBO 分区仍与备份哈希匹配。正常重启的 SSH 报告 `6.16.7-op8-repaired` 与 `vbmeta_a`。设备原有的 `qbootctl -m` 服务执行成功。Wi-Fi、SSH、Docker 和 OpenClaw 已验证，B 槽保留原内核供回退。
+
+本机组装步骤由 `scripts/assemble_boot_slot.py` 复现。它分别验证完整分区备份和真机试启动镜像的 SHA-256，再生成与本次写入完全一致的 `boot_a` 文件。原有 AVB 页脚和元数据尺寸保留，工具不会给新内容签名；本次真机使用的是已解锁的引导加载器。该脚本不对设备执行任何操作。
