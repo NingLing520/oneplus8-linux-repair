@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 
-if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55|x55-sahara(-hello|-resume|-efs|-runtime|-nv|-sync)?)$ ]]; then
-    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55|x55-sahara-efs|x55-sahara-runtime|x55-sahara-nv|x55-sahara-sync\n' "$0" >&2
+if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55|x55-sahara(-hello|-resume|-efs|-runtime|-nv|-sync|-ims)?)$ ]]; then
+    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55|x55-sahara-efs|x55-sahara-runtime|x55-sahara-nv|x55-sahara-sync|x55-sahara-ims\n' "$0" >&2
     exit 2
 fi
 
@@ -24,7 +24,7 @@ if [[ $variant == x55-sahara* ]]; then
         "$project_dir/patches/experimental/0002-instantnoodle-sdx55-sahara-profile.patch"
         "$project_dir/patches/experimental/0003-instantnoodle-sdx55-sahara-loader.patch"
     )
-    if [[ $variant == x55-sahara-runtime || $variant == x55-sahara-nv || $variant == x55-sahara-sync ]]; then
+    if [[ $variant == x55-sahara-runtime || $variant == x55-sahara-nv || $variant == x55-sahara-sync || $variant == x55-sahara-ims ]]; then
         experiment_patches+=(
             "$project_dir/patches/experimental/0004-instantnoodle-sdx55-ipcr-rings.patch"
             "$project_dir/patches/experimental/0005-instantnoodle-sdx55-runtime-pm.patch"
@@ -32,10 +32,13 @@ if [[ $variant == x55-sahara* ]]; then
         # The runtime patches modify the profile; the workflow checked the
         # original profile before applying it.
         first_check=2
-        if [[ $variant == x55-sahara-sync ]]; then
+        if [[ $variant == x55-sahara-sync || $variant == x55-sahara-ims ]]; then
             experiment_patches+=("$project_dir/patches/experimental/0006-instantnoodle-sdx55-volatile-efs-sync.patch")
             # The sync patch extends the Sahara loader.
             first_check=3
+        fi
+        if [[ $variant == x55-sahara-ims ]]; then
+            experiment_patches+=("$project_dir/patches/experimental/0007-instantnoodle-sdx55-mhi-net.patch")
         fi
     else
         first_check=1
@@ -87,6 +90,10 @@ if [[ $variant == x55* ]]; then
     if [[ $variant == x55-sahara* ]]; then
         "$source_dir/scripts/config" --file "$selected/.config" --module MHI_BUS_ONEPLUS_X55_SAHARA
     fi
+    if [[ $variant == x55-sahara-ims ]]; then
+        "$source_dir/scripts/config" --file "$selected/.config" \
+            --enable ETHERNET --enable NET_VENDOR_QUALCOMM --module MHI_NET --module RMNET
+    fi
     make -C "$source_dir" O="$selected" olddefconfig
     experiment_diff=$("$source_dir/scripts/diffconfig" "$build_dir/repaired/.config" "$selected/.config")
     expected_diff=" LOCALVERSION \"-op8-repaired\" -> \"-op8-$variant\""
@@ -94,7 +101,16 @@ if [[ $variant == x55* ]]; then
         grep -Fx 'CONFIG_MHI_BUS_ONEPLUS_X55_SAHARA=m' "$selected/.config"
         expected_diff+=$'\n MHI_BUS_ONEPLUS_X55_SAHARA n -> m'
     fi
-    test "$experiment_diff" = "$expected_diff"
+    if [[ $variant == x55-sahara-ims ]]; then
+        for setting in CONFIG_ETHERNET=y CONFIG_NET_VENDOR_QUALCOMM=y CONFIG_MHI_NET=m CONFIG_RMNET=m; do
+            grep -Fx "$setting" "$selected/.config"
+        done
+        # Enabling ETHERNET exposes the vendor menus and RMNET selects GRO_CELLS.
+        guarded_diff=$(printf '%s\n' "$experiment_diff" | awk '!/^ (ETHERNET|GRO_CELLS|MHI_NET) / && !/^\+(NET_VENDOR_[A-Z0-9_]+|RMNET|GRO_CELLS) / && !/^\+[A-Z0-9_]+ n$/')
+        test "$guarded_diff" = "$expected_diff"
+    else
+        test "$experiment_diff" = "$expected_diff"
+    fi
     printf '%s\n' "$experiment_diff" | tee "$artifact_dir/x55-config-diff.txt"
 fi
 fdt=arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dtb
@@ -126,6 +142,7 @@ if [[ $variant != baseline ]]; then
     checked_modules=(uas r8152)
     if [[ $variant == x55* ]]; then checked_modules+=(mhi_pci_generic); fi
     if [[ $variant == x55-sahara* ]]; then checked_modules+=(mhi_oneplus_x55_sahara); fi
+    if [[ $variant == x55-sahara-ims ]]; then checked_modules+=(mhi_net rmnet); fi
     for module in "${checked_modules[@]}"; do
         vermagic=$(modinfo -b "$module_dir" -k "$release" -F vermagic "$module")
         [[ ${vermagic%% *} == "$release" ]] || {

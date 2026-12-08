@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 PAGE = 4096
 BOOT_PARTITION_BYTES = 96 * 1024 * 1024
 MAX_RAMDISK_BYTES = 256 * 1024 * 1024
-RELEASE = re.compile(r"6\.16\.7-op8-(baseline|repaired|x55|x55-sahara(?:-hello|-resume|-efs|-runtime|-nv|-sync)?)")
+RELEASE = re.compile(r"6\.16\.7-op8-(baseline|repaired|x55|x55-sahara(?:-hello|-resume|-efs|-runtime|-nv|-sync|-ims)?)")
 NOVATEK_PANEL = "kernel/drivers/gpu/drm/panel/panel-novatek-nt36523.ko"
 ONEPLUS_PANEL = "kernel/drivers/gpu/drm/panel/panel-samsung-amb655uv01.ko"
 WIFI_FIRMWARE = frozenset({

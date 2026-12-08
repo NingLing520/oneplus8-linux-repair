@@ -1,0 +1,22 @@
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index f177280..4b2b276 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -568,7 +568,7 @@ static const struct mhi_channel_config instantnoodle_sdx55_sahara_channels[] = {
+ 	/* Stock SDX55 mapping uses no burst on IP_HW0. */
+ 	{
+ 		.num = 100,
+-		.name = "IP_HW0_MBIM",
++		.name = "IP_HW0",
+ 		.num_elements = 128,
+ 		.event_ring = 2,
+ 		.dir = DMA_TO_DEVICE,
+@@ -581,7 +581,7 @@ static const struct mhi_channel_config instantnoodle_sdx55_sahara_channels[] = {
+ 	},
+ 	{
+ 		.num = 101,
+-		.name = "IP_HW0_MBIM",
++		.name = "IP_HW0",
+ 		.num_elements = 128,
+ 		.event_ring = 3,
+ 		.dir = DMA_FROM_DEVICE,

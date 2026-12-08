@@ -8,7 +8,7 @@ on:
         required: true
         default: compile
         type: choice
-        options: [compile, full, sahara, runtime, nv, sync]
+        options: [compile, full, sahara, runtime, nv, sync, ims]
 
 permissions:
   contents: read
@@ -98,25 +98,30 @@ jobs:
               git -C "$kernel" apply "$patch"
             done
           fi
-          if [ "$X55_MODE" = runtime ] || [ "$X55_MODE" = nv ] || [ "$X55_MODE" = sync ]; then
+          if [ "$X55_MODE" = runtime ] || [ "$X55_MODE" = nv ] || [ "$X55_MODE" = sync ] || [ "$X55_MODE" = ims ]; then
             for patch in "$PWD"/patches/experimental/0004-instantnoodle-sdx55-ipcr-rings.patch \
                          "$PWD"/patches/experimental/0005-instantnoodle-sdx55-runtime-pm.patch; do
               git -C "$kernel" apply --check "$patch"
               git -C "$kernel" apply "$patch"
             done
           fi
-          if [ "$X55_MODE" = sync ]; then
+          if [ "$X55_MODE" = sync ] || [ "$X55_MODE" = ims ]; then
             patch="$PWD/patches/experimental/0006-instantnoodle-sdx55-volatile-efs-sync.patch"
+            git -C "$kernel" apply --check "$patch"
+            git -C "$kernel" apply "$patch"
+          fi
+          if [ "$X55_MODE" = ims ]; then
+            patch="$PWD/patches/experimental/0007-instantnoodle-sdx55-mhi-net.patch"
             git -C "$kernel" apply --check "$patch"
             git -C "$kernel" apply "$patch"
           fi
       - name: Build the isolated X55 kernel and modules
         env:
-          X55_VARIANT: ${{ inputs.mode == 'sync' && 'x55-sahara-sync' || inputs.mode == 'nv' && 'x55-sahara-nv' || inputs.mode == 'runtime' && 'x55-sahara-runtime' || inputs.mode == 'sahara' && 'x55-sahara-efs' || 'x55' }}
+          X55_VARIANT: ${{ inputs.mode == 'ims' && 'x55-sahara-ims' || inputs.mode == 'sync' && 'x55-sahara-sync' || inputs.mode == 'nv' && 'x55-sahara-nv' || inputs.mode == 'runtime' && 'x55-sahara-runtime' || inputs.mode == 'sahara' && 'x55-sahara-efs' || 'x55' }}
         run: bash scripts/build-kernel.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/build" "$PWD/dist" "$X55_VARIANT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.mode == 'sync' && 'oneplus8-6.16.7-x55-sahara-sync-experimental' || inputs.mode == 'nv' && 'oneplus8-6.16.7-x55-sahara-nv-experimental' || inputs.mode == 'runtime' && 'oneplus8-6.16.7-x55-sahara-runtime-experimental' || inputs.mode == 'sahara' && 'oneplus8-6.16.7-x55-sahara-efs-experimental' || 'oneplus8-6.16.7-x55-experimental' }}
+          name: ${{ inputs.mode == 'ims' && 'oneplus8-6.16.7-x55-sahara-ims-experimental' || inputs.mode == 'sync' && 'oneplus8-6.16.7-x55-sahara-sync-experimental' || inputs.mode == 'nv' && 'oneplus8-6.16.7-x55-sahara-nv-experimental' || inputs.mode == 'runtime' && 'oneplus8-6.16.7-x55-sahara-runtime-experimental' || inputs.mode == 'sahara' && 'oneplus8-6.16.7-x55-sahara-efs-experimental' || 'oneplus8-6.16.7-x55-experimental' }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
