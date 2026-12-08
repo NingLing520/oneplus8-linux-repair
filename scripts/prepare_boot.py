@@ -16,6 +16,14 @@ PAGE = 4096
 BOOT_PARTITION_BYTES = 96 * 1024 * 1024
 MAX_RAMDISK_BYTES = 256 * 1024 * 1024
 RELEASE = re.compile(r"6\.16\.7-op8-(baseline|repaired)")
+NOVATEK_PANEL = "kernel/drivers/gpu/drm/panel/panel-novatek-nt36523.ko"
+ONEPLUS_PANEL = "kernel/drivers/gpu/drm/panel/panel-samsung-amb655uv01.ko"
+
+
+def unused_reference_module(path, dtb, built_in):
+    # The reference ramdisk also bundled a Xiaomi/Lenovo-specific panel module.
+    return (path == NOVATEK_PANEL and b"samsung,amb655uv01\0" in dtb
+            and ONEPLUS_PANEL in built_in)
 
 
 def align(length, boundary):
@@ -118,7 +126,7 @@ def inflate_ramdisk(compressed):
     return data
 
 
-def replace_modules(compressed, module_archive, release):
+def replace_modules(compressed, module_archive, release, dtb):
     import zstandard
 
     data = inflate_ramdisk(compressed)
@@ -170,9 +178,13 @@ def replace_modules(compressed, module_archive, release):
                 if len(archive) > MAX_RAMDISK_BYTES:
                     raise ValueError("Candidate initramfs exceeds staging memory limit")
 
-    missing = sorted(old_module_paths - written - built_in)
+    absent = old_module_paths - written - built_in
+    omitted = {path for path in absent if unused_reference_module(path, dtb, built_in)}
+    missing = sorted(absent - omitted)
     if missing:
         raise ValueError("Missing existing early module paths: " + ", ".join(missing))
+    for path in sorted(omitted):
+        print(f"Omitting the unused reference panel module: {path}")
     if not root_present or not {"modules.dep.bin", "modules.builtin"} <= written:
         raise ValueError("Candidate archive lacks release directory or kernel module indexes")
     add_cpio(archive, "TRAILER!!!", max_inode + 1)
@@ -191,7 +203,7 @@ def main():
         header, dtb, original_ramdisk, original_size = unpack_template(args.reference)
         release, kernel = verify_artifact(args.artifact_directory)
         kernel += dtb
-        ramdisk = replace_modules(original_ramdisk, args.artifact_directory / "modules.tar.zst", release)
+        ramdisk = replace_modules(original_ramdisk, args.artifact_directory / "modules.tar.zst", release, dtb)
         struct.pack_into("<I", header, 8, len(kernel))
         struct.pack_into("<I", header, 16, len(ramdisk))
         if any(header[576:608]):

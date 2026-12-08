@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import Path, PurePosixPath
 
-from prepare_boot import cpio_entries, inflate_ramdisk, unpack_template
+from prepare_boot import cpio_entries, inflate_ramdisk, unpack_template, unused_reference_module
 
 MODULE_FILE = re.compile(r"^(.+)\.ko(?:\.(?:gz|xz|zst))?$")
 
@@ -30,7 +30,7 @@ def main():
     parser.add_argument("--modules", type=Path, help="Verified modules.tar.zst from Actions")
     args = parser.parse_args()
     try:
-        _, _, ramdisk, _ = unpack_template(args.boot)
+        _, dtb, ramdisk, _ = unpack_template(args.boot)
         names = [name for name, _, _ in cpio_entries(inflate_ramdisk(ramdisk))]
         original = {module for name in names if (module := local_module(name))}
         if not original:
@@ -47,15 +47,25 @@ def main():
         if not available:
             raise ValueError("No modules found in the candidate archive")
         print(f"Candidate module releases: {', '.join(sorted({r for r, _ in available}))}")
-        missing = sorted({name for _, name in original} - {name for _, name in available})
+        absent = {name for _, name in original} - {name for _, name in available}
+        built_in = set()
+        for name in inventory.splitlines():
+            if name.endswith("/modules.builtin"):
+                result = subprocess.run(["tar", "-xOf", str(args.modules), name], check=True,
+                                        text=True, capture_output=True)
+                built_in.update(result.stdout.splitlines())
+        omitted = {name for name in absent if unused_reference_module(name + ".ko", dtb, built_in)}
+        missing = sorted(absent - omitted - {path.removesuffix(".ko") for path in built_in})
+        for name in sorted(omitted):
+            print(f"Unused reference panel module: {name}")
         if missing:
             print(f"Early module paths needing review ({len(missing)}):")
             for item in missing:
                 print(f"  {item}")
             print("A missing path may have moved or become built-in; check the new config.")
             return 1
-        print("All existing early module paths are present in the candidate archive.")
-        print("The new initramfs still needs the matching modules and regenerated dependency indexes.")
+        print("All required early modules are accounted for by the module archive and built-ins.")
+        print("The candidate preparation tool rebuilds the ramdisk with this release’s module tree and dependency indexes.")
         return 0
     except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Boot audit failed: {error}")
