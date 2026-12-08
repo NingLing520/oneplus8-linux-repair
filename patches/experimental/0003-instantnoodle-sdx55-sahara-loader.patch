@@ -33,7 +33,7 @@ new file mode 100644
 index 0000000..80e851b
 --- /dev/null
 +++ b/drivers/bus/mhi/host/oneplus_x55_sahara.c
-@@ -0,0 +1,600 @@
+@@ -0,0 +1,623 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * OnePlus 8 SDX55 Sahara firmware loader.
@@ -74,6 +74,7 @@ index 0000000..80e851b
 +#define SAHARA_TX_BATCH_BUFFERS		8
 +#define SAHARA_NO_ACTIVE_IMAGE		U32_MAX
 +#define SAHARA_VERSION			2
++#define SAHARA_MIN_VERSION		1
 +#define SAHARA_MODE_IMAGE_TX_PENDING	0
 +#define SAHARA_MODE_IMAGE_TX_COMPLETE	1
 +
@@ -160,6 +161,7 @@ index 0000000..80e851b
 +	atomic_t tx_error;
 +	bool read_in_progress;
 +	bool transport_failed;
++	bool image_session;
 +	bool stopping;
 +	bool tx_waiting;
 +};
@@ -233,7 +235,7 @@ index 0000000..80e851b
 +	return ret;
 +}
 +
-+static int sahara_queue_hello(struct sahara_context *ctx, u32 mode)
++static int sahara_queue_hello(struct sahara_context *ctx, u32 version, u32 mode)
 +{
 +	struct sahara_hello_resp *response = sahara_get_control_buf(ctx);
 +	int ret, i;
@@ -243,8 +245,8 @@ index 0000000..80e851b
 +	memset(response, 0, sizeof(*response));
 +	response->header.cmd = cpu_to_le32(SAHARA_HELLO_RESP_CMD);
 +	response->header.length = cpu_to_le32(sizeof(*response));
-+	response->version = cpu_to_le32(SAHARA_VERSION);
-+	response->version_compat = cpu_to_le32(1);
++	response->version = cpu_to_le32(version);
++	response->version_compat = cpu_to_le32(SAHARA_MIN_VERSION);
 +	response->status = 0;
 +	response->mode = cpu_to_le32(mode);
 +	ret = mhi_queue_buf(ctx->mhi_dev, DMA_TO_DEVICE, response,
@@ -385,22 +387,43 @@ index 0000000..80e851b
 +		goto requeue;
 +	}
 +
++	if (!ctx->image_session && command != SAHARA_HELLO_CMD) {
++		dev_warn_ratelimited(&ctx->mhi_dev->dev,
++				     "Sahara command %u outside image session\n", command);
++		goto requeue;
++	}
++
 +	switch (command) {
 +	case SAHARA_HELLO_CMD: {
 +		struct sahara_hello *hello = ctx->rx_buf;
-+		u32 mode;
++		u32 version, compatible, mode, agreed_version;
 +
 +		if (packet_len != SAHARA_HELLO_LENGTH || ctx->rx_len < packet_len) {
 +			ret = -EPROTO;
 +			break;
 +		}
++		version = le32_to_cpu(hello->version);
++		compatible = le32_to_cpu(hello->version_compat);
 +		mode = le32_to_cpu(hello->mode);
-+		if (le32_to_cpu(hello->version) < 1 ||
-+		    mode > SAHARA_MODE_IMAGE_TX_COMPLETE) {
++		dev_info_ratelimited(&ctx->mhi_dev->dev,
++				     "Sahara HELLO version=%u compatible=%u max_length=%u mode=%u\n",
++				     version, compatible,
++				     le32_to_cpu(hello->max_length), mode);
++		if (ctx->read_in_progress) {
++			sahara_finish_read(ctx, -EPROTO);
++			ctx->image_session = false;
++			break;
++		}
++		ctx->image_session = false;
++		agreed_version = min_t(u32, version, SAHARA_VERSION);
++		if (mode > SAHARA_MODE_IMAGE_TX_COMPLETE ||
++		    agreed_version < SAHARA_MIN_VERSION ||
++		    compatible > agreed_version) {
 +			ret = -EPROTONOSUPPORT;
 +			break;
 +		}
-+		ret = sahara_queue_hello(ctx, mode);
++		ret = sahara_queue_hello(ctx, agreed_version, mode);
++		ctx->image_session = !ret;
 +		break;
 +	}
 +	case SAHARA_READ_DATA_CMD: {

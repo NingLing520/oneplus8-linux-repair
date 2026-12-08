@@ -4,7 +4,7 @@ set -eu
 
 release=$(uname -r)
 case "$release" in
-    6.16.7-op8-x55|6.16.7-op8-x55-sahara) ;;
+    6.16.7-op8-x55|6.16.7-op8-x55-sahara|6.16.7-op8-x55-sahara-hello) ;;
     *) exit 1 ;;
 esac
 tr '\000' '\n' </proc/device-tree/compatible | grep -qx 'oneplus,instantnoodle' || exit 1
@@ -36,7 +36,7 @@ fi
 firmware=/run/oneplus8-x55/firmware/qcom/instantnoodle/sdx55m/sbl1.mbn
 printf '%s  %s\n' edd6d21e27302f88969ce00c78d66c042e06ff85b78e4609826655b5e4617d99 "$firmware" |
     sha256sum --status -c || { phase 'Firmware checksum failed. Stopping.'; exit 1; }
-if [ "$release" = 6.16.7-op8-x55-sahara ]; then
+if [ "$release" != 6.16.7-op8-x55 ]; then
     if ! (cd /usr/lib/firmware/qcom/instantnoodle/sdx55m &&
           printf '%s  SHA256SUMS\n' b5e65d47d0c9e4b9f99033bb4615fcf1e7fc4ccd52d46f4c4aaa98a9de2daf9d |
               sha256sum --status -c &&
@@ -62,7 +62,7 @@ mhi_messages="$address:.*(MHI PCI device found|experimental OnePlus 8|failed to 
 probe_timeout=40
 trace_instance=
 set -- instantnoodle_sdx55_firmware=1
-if [ "$release" = 6.16.7-op8-x55-sahara ]; then
+if [ "$release" != 6.16.7-op8-x55 ]; then
     /usr/sbin/modprobe mhi_oneplus_x55_sahara ||
         { phase 'Sahara firmware service failed to load. Stopping.'; exit 1; }
     set -- "$@" instantnoodle_sdx55_sahara=1

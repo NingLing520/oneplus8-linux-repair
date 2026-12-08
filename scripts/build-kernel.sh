@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 
-if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55|x55-sahara)$ ]]; then
-    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55|x55-sahara\n' "$0" >&2
+if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55|x55-sahara(-hello)?)$ ]]; then
+    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55|x55-sahara-hello\n' "$0" >&2
     exit 2
 fi
 
@@ -19,7 +19,7 @@ experiment_patches=()
 if [[ $variant == x55* ]]; then
     experiment_patches=("$experiment")
 fi
-if [[ $variant == x55-sahara ]]; then
+if [[ $variant == x55-sahara* ]]; then
     experiment_patches+=(
         "$project_dir/patches/experimental/0002-instantnoodle-sdx55-sahara-profile.patch"
         "$project_dir/patches/experimental/0003-instantnoodle-sdx55-sahara-loader.patch"
@@ -70,13 +70,13 @@ if [[ $variant == x55* ]]; then
     mkdir -p "$selected"
     cp "$build_dir/repaired/.config" "$selected/.config"
     "$source_dir/scripts/config" --file "$selected/.config" --set-str LOCALVERSION "-op8-$variant"
-    if [[ $variant == x55-sahara ]]; then
+    if [[ $variant == x55-sahara* ]]; then
         "$source_dir/scripts/config" --file "$selected/.config" --module MHI_BUS_ONEPLUS_X55_SAHARA
     fi
     make -C "$source_dir" O="$selected" olddefconfig
     experiment_diff=$("$source_dir/scripts/diffconfig" "$build_dir/repaired/.config" "$selected/.config")
     expected_diff=" LOCALVERSION \"-op8-repaired\" -> \"-op8-$variant\""
-    if [[ $variant == x55-sahara ]]; then
+    if [[ $variant == x55-sahara* ]]; then
         grep -Fx 'CONFIG_MHI_BUS_ONEPLUS_X55_SAHARA=m' "$selected/.config"
         expected_diff+=$'\n MHI_BUS_ONEPLUS_X55_SAHARA n -> m'
     fi
@@ -91,7 +91,7 @@ if [[ $release != "6.16.7-op8-$variant" ]]; then
     exit 1
 fi
 printf 'Verified release: %s\n' "$release"
-if [[ $variant == x55-sahara ]]; then
+if [[ $variant == x55-sahara* ]]; then
     make -C "$source_dir" O="$selected" -j"$(nproc)" modules_prepare
     make -C "$source_dir" O="$selected" -j"$(nproc)" \
         drivers/bus/mhi/host/pci_generic.o drivers/bus/mhi/host/oneplus_x55_sahara.o
@@ -111,7 +111,7 @@ test -s "$module_tree/modules.dep"
 if [[ $variant != baseline ]]; then
     checked_modules=(uas r8152)
     if [[ $variant == x55* ]]; then checked_modules+=(mhi_pci_generic); fi
-    if [[ $variant == x55-sahara ]]; then checked_modules+=(mhi_oneplus_x55_sahara); fi
+    if [[ $variant == x55-sahara* ]]; then checked_modules+=(mhi_oneplus_x55_sahara); fi
     for module in "${checked_modules[@]}"; do
         vermagic=$(modinfo -b "$module_dir" -k "$release" -F vermagic "$module")
         [[ ${vermagic%% *} == "$release" ]] || {
