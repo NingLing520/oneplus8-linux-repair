@@ -1,0 +1,15 @@
+# 真机启动前的准备
+
+现有 Linux 启动包使用 Android boot v0 头和 4096 字节页。在压缩内核后附带设备树，另带 gzip 压缩的 Debian initramfs。现有 initramfs 有 95 个和 `6.16.7` 配套的早期模块，新版内核的版本后缀分别为 `-op8-baseline` 和 `-op8-repaired`。新旧模块不能混用。
+
+拿到通过校验的构建产物后，运行下面的本地只读审核。它需要 Python 3.10 或更新版本，以及支持 Zstandard 的 tar。输入的现有镜像只保留在本机。
+
+```sh
+python scripts/audit-initramfs.py /path/to/6.16.7_boot.img --modules /path/to/modules.tar.zst
+```
+
+如果有路径缺失，先逐项确认模块是否改名、移动或已内建。制作真机启动包时，用新内核对应的模块重建 initramfs 和模块依赖索引，并在 Debian 根文件系统中准备同一版本的完整模块树。还要检查附加设备树、启动参数、分区大小与原布局。
+
+首次真机验证前，应从单独的电脑确认救援连接并识别活动槽。保留现有 Debian 启动路径，通过受控的试启动验证 A 组，再验证 B 组。任何手机重启、刷写或槽位变更都需要设备所有者明确确认。
+
+GitHub Actions 的 QEMU 测试使用干净的测试 initramfs，覆盖软件功能。它无法验证该手机的供电、USB 外设、基带、启动加载器或恢复路径。
