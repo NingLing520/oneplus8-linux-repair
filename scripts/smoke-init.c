@@ -28,7 +28,7 @@ static void finish(int ok, const char *detail)
 
 static int create_binder(const char *control, const char *device, dev_t *id)
 {
-    struct binderfs_device request = { .name = "binder" };
+    struct binderfs_device request = { .name = "op8-smoke-binder" };
     struct stat state;
     int fd = open(control, O_RDONLY | O_CLOEXEC);
     if (fd == -1)
@@ -118,8 +118,8 @@ int main(void)
         finish(0, "second BinderFS mount");
     dev_t first;
     dev_t second;
-    if (create_binder("/binder1/binder-control", "/binder1/binder", &first) == -1 ||
-        create_binder("/binder2/binder-control", "/binder2/binder", &second) == -1)
+    if (create_binder("/binder1/binder-control", "/binder1/op8-smoke-binder", &first) == -1 ||
+        create_binder("/binder2/binder-control", "/binder2/op8-smoke-binder", &second) == -1)
         finish(0, "could not allocate BinderFS devices");
     if (first == second)
         finish(0, "BinderFS mounts returned the same device");

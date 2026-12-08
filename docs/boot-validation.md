@@ -13,3 +13,5 @@ python scripts/audit-initramfs.py /path/to/6.16.7_boot.img --modules /path/to/mo
 首次真机验证前，应从单独的电脑确认救援连接并识别活动槽。保留现有 Debian 启动路径，通过受控的试启动验证 A 组，再验证 B 组。任何手机重启、刷写或槽位变更都需要设备所有者明确确认。
 
 GitHub Actions 的 QEMU 测试使用干净的测试 initramfs，覆盖软件功能。它无法验证该手机的供电、USB 外设、基带、启动加载器或恢复路径。
+
+`prepare_boot.py` 可在本机根据通过校验的 CI 产物准备候选镜像。它保留原模板的启动参数和附加设备树，用对应版本的模块树替换 initramfs 中的旧模块，并检验 96 MiB 分区容量。它需要 Python 3.11+ 和 `zstandard`。产物只用于后续验收，制作文件不会向手机写入任何内容。
