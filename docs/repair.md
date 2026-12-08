@@ -4,7 +4,7 @@ A 是现有 `6.16.7_boot.img` 和 `linux_dtbo.img`，B 是 `IN2010_13.1.0.190(CN
 
 ## 首轮补丁
 
-`linux-6.16.7-baseline.config` 逐字节取自 A 的内嵌 `IKCONFIG`。`0001-binderfs-dmabuf-usb.patch` 从这个基线修改以下四项。
+`linux-6.16.7-baseline.config` 逐字节取自 A 的内嵌 `IKCONFIG`。已通过只读 SSH 核对运行中的 `/proc/config.gz`，解压后的 SHA-256 与该基线逐字节一致。`0001-binderfs-dmabuf-usb.patch` 从这个基线修改以下四项。
 
 | 配置 | A 原值 | B 原值 | 补丁 | 用途 |
 | --- | --- | --- | --- | --- |

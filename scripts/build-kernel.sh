@@ -52,12 +52,10 @@ fdt=arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dtb
 make -C "$source_dir" O="$selected" -j"$(nproc)" prepare
 release=$(make -s -C "$source_dir" O="$selected" kernelrelease)
 if [[ $release != "6.16.7-op8-$variant" ]]; then
-    printf 'Expected release 6.16.7-op8-%s; got %s
-' "$variant" "$release" >&2
+    printf 'Expected release 6.16.7-op8-%s; got %s\n' "$variant" "$release" >&2
     exit 1
 fi
-printf 'Verified release: %s
-' "$release"
+printf 'Verified release: %s\n' "$release"
 make -C "$source_dir" O="$selected" -j"$(nproc)" Image Image.gz qcom/sm8250-oneplus-instantnoodle.dtb
 test -s "$selected/arch/arm64/boot/Image"
 test -s "$selected/$fdt"
@@ -74,8 +72,7 @@ if [[ $variant == repaired ]]; then
     for module in uas r8152; do
         vermagic=$(modinfo -b "$module_dir" -k "$release" -F vermagic "$module")
         [[ ${vermagic%% *} == "$release" ]] || {
-            printf 'Unexpected vermagic for %s: %s
-' "$module" "$vermagic" >&2
+            printf 'Unexpected vermagic for %s: %s\n' "$module" "$vermagic" >&2
             exit 1
         }
     done
