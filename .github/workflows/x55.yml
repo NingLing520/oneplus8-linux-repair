@@ -99,9 +99,11 @@ jobs:
             done
           fi
           if [ "$X55_MODE" = runtime ]; then
-            patch="$PWD/patches/experimental/0004-instantnoodle-sdx55-ipcr-rings.patch"
-            git -C "$kernel" apply --check "$patch"
-            git -C "$kernel" apply "$patch"
+            for patch in "$PWD"/patches/experimental/0004-instantnoodle-sdx55-ipcr-rings.patch \
+                         "$PWD"/patches/experimental/0005-instantnoodle-sdx55-runtime-pm.patch; do
+              git -C "$kernel" apply --check "$patch"
+              git -C "$kernel" apply "$patch"
+            done
           fi
       - name: Build the isolated X55 kernel and modules
         env:

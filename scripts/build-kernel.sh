@@ -25,8 +25,11 @@ if [[ $variant == x55-sahara* ]]; then
         "$project_dir/patches/experimental/0003-instantnoodle-sdx55-sahara-loader.patch"
     )
     if [[ $variant == x55-sahara-runtime ]]; then
-        experiment_patches+=("$project_dir/patches/experimental/0004-instantnoodle-sdx55-ipcr-rings.patch")
-        # The fourth patch modifies the profile; the workflow checked the
+        experiment_patches+=(
+            "$project_dir/patches/experimental/0004-instantnoodle-sdx55-ipcr-rings.patch"
+            "$project_dir/patches/experimental/0005-instantnoodle-sdx55-runtime-pm.patch"
+        )
+        # The runtime patches modify the profile; the workflow checked the
         # original profile before applying it.
         first_check=2
     else

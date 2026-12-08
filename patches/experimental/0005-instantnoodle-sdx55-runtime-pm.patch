@@ -1,0 +1,43 @@
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index 918eb23..816e067 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1074,6 +1074,7 @@ struct mhi_pci_device {
+ 	struct work_struct recovery_work;
+ 	struct timer_list health_check_timer;
+ 	unsigned long status;
++	bool keep_runtime_active;
+ };
+ 
+ static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
+@@ -1092,6 +1093,9 @@ static void mhi_pci_write_reg(struct mhi_controller *mhi_cntrl,
+ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
+ 			      enum mhi_callback cb)
+ {
++	struct mhi_pci_device *mhi_pdev = container_of(mhi_cntrl,
++						      struct mhi_pci_device,
++						      mhi_cntrl);
+ 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+ 
+ 	/* Nothing to do for now */
+@@ -1102,7 +1106,11 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
+ 		pm_runtime_forbid(&pdev->dev);
+ 		break;
+ 	case MHI_CB_EE_MISSION_MODE:
+-		pm_runtime_allow(&pdev->dev);
++		/* The experimental OnePlus 8 SDX55 cannot resume from M3. */
++		if (mhi_pdev->keep_runtime_active)
++			pm_runtime_forbid(&pdev->dev);
++		else
++			pm_runtime_allow(&pdev->dev);
+ 		break;
+ 	default:
+ 		break;
+@@ -1363,6 +1371,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
+ 	timer_setup(&mhi_pdev->health_check_timer, health_check, 0);
+ 
++	mhi_pdev->keep_runtime_active = use_instantnoodle_sahara;
+ 	mhi_cntrl_config = use_instantnoodle_sahara ?
+ 		&instantnoodle_sdx55_sahara_config : info->config;
+ 	mhi_cntrl = &mhi_pdev->mhi_cntrl;
