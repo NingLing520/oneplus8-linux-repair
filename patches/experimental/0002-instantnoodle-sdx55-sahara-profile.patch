@@ -1,0 +1,137 @@
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index e67b911..fb8586f 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -29,6 +29,11 @@ module_param(instantnoodle_sdx55_firmware, bool, 0444);
+ MODULE_PARM_DESC(instantnoodle_sdx55_firmware,
+ 		 "Use an experimental host bootstrap on the OnePlus 8 SDX55");
+ 
++static bool instantnoodle_sdx55_sahara;
++module_param(instantnoodle_sdx55_sahara, bool, 0444);
++MODULE_PARM_DESC(instantnoodle_sdx55_sahara,
++		 "Use the experimental OnePlus 8 SDX55 Sahara channel profile");
++
+ /* PCI VID definitions */
+ #define PCI_VENDOR_ID_THALES	0x1269
+ #define PCI_VENDOR_ID_QUECTEL	0x1eac
+@@ -515,6 +520,88 @@ static const struct mhi_controller_config modem_foxconn_sdx55_config = {
+ 	.event_cfg = mhi_foxconn_sdx55_events,
+ };
+ 
++/*
++ * IN2010 F.74 puts Sahara and DIAG on data event ring 1. Ring 0 handles
++ * control plus MBIM, QMI, IPCR and DUN; rings 2 and 3 service IP_HW0.
++ * Keep only the runtime Foxconn channels needed by this profile: loopback
++ * is unused, and the Firehose pair belongs to the disabled EDL path.
++ */
++static const struct mhi_channel_config instantnoodle_sdx55_sahara_channels[] = {
++	{
++		.num = 2,
++		.name = "OP8_SAHARA",
++		.num_elements = 128,
++		.event_ring = 1,
++		.dir = DMA_TO_DEVICE,
++		.ee_mask = BIT(MHI_EE_SBL),
++		.pollcfg = 0,
++		.doorbell = MHI_DB_BRST_DISABLE,
++		.lpm_notify = false,
++		.offload_channel = false,
++		.doorbell_mode_switch = false,
++	},
++	{
++		.num = 3,
++		.name = "OP8_SAHARA",
++		.num_elements = 128,
++		.event_ring = 1,
++		.dir = DMA_FROM_DEVICE,
++		.ee_mask = BIT(MHI_EE_SBL),
++		.pollcfg = 0,
++		.doorbell = MHI_DB_BRST_DISABLE,
++		.lpm_notify = false,
++		.offload_channel = false,
++		.doorbell_mode_switch = false,
++	},
++	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 32, 1),
++	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 32, 1),
++	MHI_CHANNEL_CONFIG_UL(12, "MBIM", 32, 0),
++	MHI_CHANNEL_CONFIG_DL(13, "MBIM", 32, 0),
++	MHI_CHANNEL_CONFIG_UL(14, "QMI", 32, 0),
++	MHI_CHANNEL_CONFIG_DL(15, "QMI", 32, 0),
++	MHI_CHANNEL_CONFIG_UL(20, "IPCR", 8, 0),
++	MHI_CHANNEL_CONFIG_DL(21, "IPCR", 8, 0),
++	MHI_CHANNEL_CONFIG_UL(32, "DUN", 32, 0),
++	MHI_CHANNEL_CONFIG_DL(33, "DUN", 32, 0),
++	/* Stock SDX55 mapping uses no burst on IP_HW0. */
++	{
++		.num = 100,
++		.name = "IP_HW0_MBIM",
++		.num_elements = 128,
++		.event_ring = 2,
++		.dir = DMA_TO_DEVICE,
++		.ee_mask = BIT(MHI_EE_AMSS),
++		.pollcfg = 0,
++		.doorbell = MHI_DB_BRST_DISABLE,
++		.lpm_notify = false,
++		.offload_channel = false,
++		.doorbell_mode_switch = false,
++	},
++	{
++		.num = 101,
++		.name = "IP_HW0_MBIM",
++		.num_elements = 128,
++		.event_ring = 3,
++		.dir = DMA_FROM_DEVICE,
++		.ee_mask = BIT(MHI_EE_AMSS),
++		.pollcfg = 0,
++		.doorbell = MHI_DB_BRST_DISABLE,
++		.lpm_notify = false,
++		.offload_channel = false,
++		.doorbell_mode_switch = false,
++	},
++};
++
++static const struct mhi_controller_config instantnoodle_sdx55_sahara_config = {
++	.max_channels = 128,
++	/* The 84 MB qdsp6sw.mbn transfer runs over Sahara during power-up. */
++	.timeout_ms = 120000,
++	.num_channels = ARRAY_SIZE(instantnoodle_sdx55_sahara_channels),
++	.ch_cfg = instantnoodle_sdx55_sahara_channels,
++	.num_events = ARRAY_SIZE(mhi_foxconn_sdx55_events),
++	.event_cfg = mhi_foxconn_sdx55_events,
++};
++
+ static const struct mhi_controller_config modem_foxconn_sdx72_config = {
+ 	.max_channels = 128,
+ 	.timeout_ms = 20000,
+@@ -1252,15 +1339,21 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	struct mhi_pci_device *mhi_pdev;
+ 	struct mhi_controller *mhi_cntrl;
+ 	bool use_instantnoodle_firmware;
++	bool use_instantnoodle_sahara;
+ 	int err;
+ 
+ 	use_instantnoodle_firmware = instantnoodle_sdx55_firmware &&
+ 		info == &mhi_foxconn_sdx55_info &&
+ 		of_machine_is_compatible("oneplus,instantnoodle");
++	use_instantnoodle_sahara = use_instantnoodle_firmware &&
++		instantnoodle_sdx55_sahara;
+ 
+ 	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
+ 	if (use_instantnoodle_firmware)
+ 		dev_info(&pdev->dev, "Using experimental OnePlus 8 SDX55 firmware\n");
++	if (use_instantnoodle_sahara)
++		dev_info(&pdev->dev,
++			 "Enabling OnePlus 8 SDX55 SBL Sahara profile (EDL disabled)\n");
+ 
+ 	/* mhi_pdev.mhi_cntrl must be zero-initialized */
+ 	mhi_pdev = devm_kzalloc(&pdev->dev, sizeof(*mhi_pdev), GFP_KERNEL);
+@@ -1270,7 +1363,8 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
+ 	timer_setup(&mhi_pdev->health_check_timer, health_check, 0);
+ 
+-	mhi_cntrl_config = info->config;
++	mhi_cntrl_config = use_instantnoodle_sahara ?
++		&instantnoodle_sdx55_sahara_config : info->config;
+ 	mhi_cntrl = &mhi_pdev->mhi_cntrl;
+ 
+ 	mhi_cntrl->cntrl_dev = &pdev->dev;

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 
-if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55)$ ]]; then
-    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55\n' "$0" >&2
+if [[ $# != 4 || ! ${4} =~ ^(baseline|repaired|x55|x55-sahara)$ ]]; then
+    printf 'Usage: %s SOURCE BUILD_DIR ARTIFACT_DIR baseline|repaired|x55|x55-sahara\n' "$0" >&2
     exit 2
 fi
 
@@ -15,7 +15,21 @@ variant=$4
 revision=$(<"$project_dir/source-commit.txt")
 test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
 experiment="$project_dir/patches/experimental/0001-instantnoodle-sdx55-boot.patch"
-if [[ $variant == x55 ]]; then
+experiment_patches=()
+if [[ $variant == x55* ]]; then
+    experiment_patches=("$experiment")
+fi
+if [[ $variant == x55-sahara ]]; then
+    experiment_patches+=(
+        "$project_dir/patches/experimental/0002-instantnoodle-sdx55-sahara-profile.patch"
+        "$project_dir/patches/experimental/0003-instantnoodle-sdx55-sahara-loader.patch"
+    )
+    # The profile changes context added by the bootstrap patch. Check the two
+    # final patches here, after the workflow applied all three in order.
+    for patch_file in "${experiment_patches[@]:1}"; do
+        git -C "$source_dir" apply --reverse --check "$patch_file"
+    done
+elif [[ $variant == x55 ]]; then
     git -C "$source_dir" apply --reverse --check "$experiment"
 fi
 mkdir -p "$build_dir" "$artifact_dir"
@@ -52,13 +66,21 @@ python3 "$project_dir/scripts/check-config.py" \
     "$build_dir/repaired/.config" | tee "$artifact_dir/config-diff.txt"
 
 selected="$build_dir/$variant"
-if [[ $variant == x55 ]]; then
+if [[ $variant == x55* ]]; then
     mkdir -p "$selected"
     cp "$build_dir/repaired/.config" "$selected/.config"
-    "$source_dir/scripts/config" --file "$selected/.config" --set-str LOCALVERSION -op8-x55
+    "$source_dir/scripts/config" --file "$selected/.config" --set-str LOCALVERSION "-op8-$variant"
+    if [[ $variant == x55-sahara ]]; then
+        "$source_dir/scripts/config" --file "$selected/.config" --module MHI_BUS_ONEPLUS_X55_SAHARA
+    fi
     make -C "$source_dir" O="$selected" olddefconfig
     experiment_diff=$("$source_dir/scripts/diffconfig" "$build_dir/repaired/.config" "$selected/.config")
-    test "$experiment_diff" = ' LOCALVERSION "-op8-repaired" -> "-op8-x55"'
+    expected_diff=" LOCALVERSION \"-op8-repaired\" -> \"-op8-$variant\""
+    if [[ $variant == x55-sahara ]]; then
+        grep -Fx 'CONFIG_MHI_BUS_ONEPLUS_X55_SAHARA=m' "$selected/.config"
+        expected_diff+=$'\n MHI_BUS_ONEPLUS_X55_SAHARA n -> m'
+    fi
+    test "$experiment_diff" = "$expected_diff"
     printf '%s\n' "$experiment_diff" | tee "$artifact_dir/x55-config-diff.txt"
 fi
 fdt=arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dtb
@@ -69,6 +91,11 @@ if [[ $release != "6.16.7-op8-$variant" ]]; then
     exit 1
 fi
 printf 'Verified release: %s\n' "$release"
+if [[ $variant == x55-sahara ]]; then
+    make -C "$source_dir" O="$selected" -j"$(nproc)" modules_prepare
+    make -C "$source_dir" O="$selected" -j"$(nproc)" \
+        drivers/bus/mhi/host/pci_generic.o drivers/bus/mhi/host/oneplus_x55_sahara.o
+fi
 make -C "$source_dir" O="$selected" -j"$(nproc)" Image Image.gz qcom/sm8250-oneplus-instantnoodle.dtb
 test -s "$selected/arch/arm64/boot/Image"
 test -s "$selected/$fdt"
@@ -83,7 +110,8 @@ module_tree="$module_dir/lib/modules/$release"
 test -s "$module_tree/modules.dep"
 if [[ $variant != baseline ]]; then
     checked_modules=(uas r8152)
-    if [[ $variant == x55 ]]; then checked_modules+=(mhi_pci_generic); fi
+    if [[ $variant == x55* ]]; then checked_modules+=(mhi_pci_generic); fi
+    if [[ $variant == x55-sahara ]]; then checked_modules+=(mhi_oneplus_x55_sahara); fi
     for module in "${checked_modules[@]}"; do
         vermagic=$(modinfo -b "$module_dir" -k "$release" -F vermagic "$module")
         [[ ${vermagic%% *} == "$release" ]] || {
@@ -103,11 +131,11 @@ zstd -qt "$artifact_dir/modules.tar.zst"
     printf 'variant=%s\nsource_commit=%s\nkernel_release=%s\n' "$variant" "$revision" "$release"
     printf 'configuration_source=embedded Linux 6.16.7 IKCONFIG\n'
     printf 'debug_symbols=disabled for all variants\n'
-    if [[ $variant == x55 ]]; then
-        printf 'experiment_patch_sha256=%s\n' "$(sha256sum "$experiment" | cut -d ' ' -f 1)"
-    fi
+    for patch_file in "${experiment_patches[@]}"; do
+        printf 'patch_%s_sha256=%s\n' "${patch_file##*/}" "$(sha256sum "$patch_file" | cut -d ' ' -f 1)"
+    done
     "${CROSS_COMPILE}gcc" --version | sed -n '1p'
 } > "$artifact_dir/BUILD-INFO.txt"
 files=(BUILD-INFO.txt Image.gz config-diff.txt kernel.config modules.tar.zst sm8250-oneplus-instantnoodle.dtb)
-if [[ $variant == x55 ]]; then files+=(x55-config-diff.txt); fi
+if [[ $variant == x55* ]]; then files+=(x55-config-diff.txt); fi
 (cd "$artifact_dir" && sha256sum "${files[@]}" > SHA256SUMS && sha256sum -c SHA256SUMS)

@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 PAGE = 4096
 BOOT_PARTITION_BYTES = 96 * 1024 * 1024
 MAX_RAMDISK_BYTES = 256 * 1024 * 1024
-RELEASE = re.compile(r"6\.16\.7-op8-(baseline|repaired|x55)")
+RELEASE = re.compile(r"6\.16\.7-op8-(baseline|repaired|x55|x55-sahara)")
 NOVATEK_PANEL = "kernel/drivers/gpu/drm/panel/panel-novatek-nt36523.ko"
 ONEPLUS_PANEL = "kernel/drivers/gpu/drm/panel/panel-samsung-amb655uv01.ko"
 WIFI_FIRMWARE = frozenset({
@@ -27,6 +27,8 @@ BLUETOOTH_FIRMWARE = frozenset({"qca/htbtfw20.tlv", "qca/htnv20.bin"})
 X55_SBL_PATH = "usr/lib/firmware/qcom/instantnoodle/sdx55m/sbl1.mbn"
 # Verified from the OnePlus 8 F.74 modem partition. Do not substitute the similarly named file in Debian.
 X55_SBL_SHA256 = "edd6d21e27302f88969ce00c78d66c042e06ff85b78e4609826655b5e4617d99"
+# Device tree from the verified PCIe2 MBI-only OnePlus 8 boot test.
+X55_MSI_DTB_SHA256 = "03a5b5d672d9a5b2d20051941c75651dd770f72dc34acf366aa8362c2d03683a"
 
 
 def unused_reference_module(path, dtb, built_in):
@@ -285,15 +287,24 @@ def main():
     parser.add_argument("--x55-sbl", type=Path, help="Opt in to a RAM-only test using the exact local F.74 SDX55 SBL")
     parser.add_argument("--x55-deferred", action="store_true",
                         help="Load the modem driver after reaching Debian and capture persistent logs")
+    parser.add_argument("--x55-msi-dtb", type=Path,
+                        help="The exact OnePlus 8 DTB verified during the PCIe2 MSI-only test")
     args = parser.parse_args()
     if args.output.exists() or args.output.suffix != ".img":
         parser.error("Output must be a new local .img file")
     try:
         header, dtb, original_ramdisk, original_size = unpack_template(args.reference)
         release, kernel = verify_artifact(args.artifact_directory)
-        if (release.endswith("-x55") != (args.x55_sbl is not None)
+        sahara = release.endswith("-x55-sahara")
+        if ((release.endswith("-x55") or sahara) != (args.x55_sbl is not None)
                 or (args.x55_sbl is not None and args.wifi_firmware is None)):
             raise ValueError("X55 test artifacts require the explicit local SBL and the verified Wi-Fi archive")
+        if sahara != (args.x55_msi_dtb is not None) or (sahara and not args.x55_deferred):
+            raise ValueError("X55 Sahara requires deferred loading and the verified PCIe2 MSI device tree")
+        if sahara:
+            dtb = args.x55_msi_dtb.read_bytes()
+            if hashlib.sha256(dtb).hexdigest() != X55_MSI_DTB_SHA256:
+                raise ValueError("PCIe2 MSI device tree does not match the verified OnePlus 8 trial")
         if args.x55_deferred:
             if args.x55_sbl is None:
                 raise ValueError("Deferred loading requires an X55 trial")

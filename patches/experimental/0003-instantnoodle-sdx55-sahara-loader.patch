@@ -1,0 +1,528 @@
+diff --git a/drivers/bus/mhi/host/Kconfig b/drivers/bus/mhi/host/Kconfig
+index da5cd0c..664ed02 100644
+--- a/drivers/bus/mhi/host/Kconfig
++++ b/drivers/bus/mhi/host/Kconfig
+@@ -21,6 +21,14 @@ config MHI_BUS_DEBUG
+ 	  reading and/or modifying some values within the MHI controller
+ 	  for debug and test purposes.
+ 
++config MHI_BUS_ONEPLUS_X55_SAHARA
++	tristate "OnePlus 8 SDX55 Sahara firmware loader"
++	depends on MHI_BUS && PCI && OF
++	help
++	  Serve the approved OnePlus 8 SDX55 modem firmware images requested
++	  over its OP8_SAHARA MHI channel. The driver binds only on the
++	  oneplus,instantnoodle platform and the matching PCI subsystem IDs.
++
+ config MHI_BUS_PCI_GENERIC
+ 	tristate "MHI PCI controller driver"
+ 	depends on MHI_BUS
+diff --git a/drivers/bus/mhi/host/Makefile b/drivers/bus/mhi/host/Makefile
+index 859c2f3..d65343a 100644
+--- a/drivers/bus/mhi/host/Makefile
++++ b/drivers/bus/mhi/host/Makefile
+@@ -4,3 +4,6 @@ mhi-$(CONFIG_MHI_BUS_DEBUG) += debugfs.o
+ 
+ obj-$(CONFIG_MHI_BUS_PCI_GENERIC) += mhi_pci_generic.o
+ mhi_pci_generic-y += pci_generic.o
++
++obj-$(CONFIG_MHI_BUS_ONEPLUS_X55_SAHARA) += mhi_oneplus_x55_sahara.o
++mhi_oneplus_x55_sahara-y := oneplus_x55_sahara.o
+diff --git a/drivers/bus/mhi/host/oneplus_x55_sahara.c b/drivers/bus/mhi/host/oneplus_x55_sahara.c
+new file mode 100644
+index 0000000..a95b4fc
+--- /dev/null
++++ b/drivers/bus/mhi/host/oneplus_x55_sahara.c
+@@ -0,0 +1,492 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * OnePlus 8 SDX55 Sahara firmware loader.
++ *
++ * Copyright (C) 2026 Timo (darknagel), Sahara loader reference attribution.
++ * This focused implementation serves only the approved read-only firmware
++ * image set. It draws on the public Sahara protocol and Linux QAIC patterns.
++ */
++
++#include <linux/firmware.h>
++#include <linux/mhi.h>
++#include <linux/limits.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pci.h>
++#include <linux/overflow.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++
++#define SAHARA_HELLO_CMD		1
++#define SAHARA_HELLO_RESP_CMD		2
++#define SAHARA_READ_DATA_CMD		3
++#define SAHARA_END_OF_IMAGE_CMD		4
++#define SAHARA_DONE_CMD			5
++#define SAHARA_DONE_RESP_CMD		6
++#define SAHARA_READ_DATA64_CMD		0x12
++
++#define SAHARA_HELLO_LENGTH		0x30
++#define SAHARA_READ_DATA_LENGTH		0x14
++#define SAHARA_READ_DATA64_LENGTH	0x20
++#define SAHARA_END_OF_IMAGE_LENGTH	0x10
++#define SAHARA_DONE_LENGTH		0x08
++#define SAHARA_PACKET_MAX_SIZE		0xffffU
++#define SAHARA_TRANSFER_MAX_SIZE	0x800000U
++#define SAHARA_TX_BATCH_BUFFERS		8
++#define SAHARA_NO_ACTIVE_IMAGE		U32_MAX
++#define SAHARA_VERSION			2
++#define SAHARA_MODE_IMAGE_TX_PENDING	0
++#define SAHARA_MODE_IMAGE_TX_COMPLETE	1
++
++struct sahara_header {
++	__le32 cmd;
++	__le32 length;
++} __packed;
++
++struct sahara_hello {
++	struct sahara_header header;
++	__le32 version;
++	__le32 version_compat;
++	__le32 max_length;
++	__le32 mode;
++	__le32 reserved[6];
++} __packed;
++
++struct sahara_hello_resp {
++	struct sahara_header header;
++	__le32 version;
++	__le32 version_compat;
++	__le32 status;
++	__le32 mode;
++	__le32 reserved[6];
++} __packed;
++
++struct sahara_read_data {
++	struct sahara_header header;
++	__le32 image_id;
++	__le32 offset;
++	__le32 length;
++} __packed;
++
++struct sahara_read_data64 {
++	struct sahara_header header;
++	__le32 image_id;
++	__le32 reserved;
++	__le64 offset;
++	__le64 length;
++} __packed;
++
++struct sahara_end_of_image {
++	struct sahara_header header;
++	__le32 image_id;
++	__le32 status;
++} __packed;
++
++static const char * const sdx55_firmware[43] = {
++	[6] = "qcom/instantnoodle/sdx55m/apps.mbn",
++	[8] = "qcom/instantnoodle/sdx55m/qdsp6sw.mbn",
++	[21] = "qcom/instantnoodle/sdx55m/sbl1.mbn",
++	[23] = "qcom/instantnoodle/sdx55m/aop.mbn",
++	[25] = "qcom/instantnoodle/sdx55m/tz.mbn",
++	[29] = "qcom/instantnoodle/sdx55m/acdb.mbn",
++	[33] = "qcom/instantnoodle/sdx55m/hyp.mbn",
++	[34] = "qcom/instantnoodle/sdx55m/mdmddr.mbn",
++	[36] = "qcom/instantnoodle/sdx55m/multi_image_qti.mbn",
++	[37] = "qcom/instantnoodle/sdx55m/multi_image.mbn",
++	[38] = "qcom/instantnoodle/sdx55m/xbl_cfg.elf",
++	[40] = "qcom/instantnoodle/sdx55m/apdp.mbn",
++	[41] = "qcom/instantnoodle/sdx55m/devcfg.mbn",
++	[42] = "qcom/instantnoodle/sdx55m/sec.elf",
++};
++
++struct sahara_context {
++	struct mhi_device *mhi_dev;
++	struct work_struct rx_work;
++	struct work_struct tx_work;
++	void *rx_buf;
++	void *control_buf;
++	void *tx_buf[SAHARA_TX_BATCH_BUFFERS];
++	size_t rx_len;
++	const struct firmware *firmware;
++	u32 active_image_id;
++	size_t read_offset;
++	size_t read_remaining;
++	atomic_t tx_batch;
++	atomic_t tx_error;
++	bool read_in_progress;
++};
++
++static void sahara_release_firmware(struct sahara_context *ctx)
++{
++	if (ctx->firmware)
++		release_firmware(ctx->firmware);
++	ctx->firmware = NULL;
++	ctx->active_image_id = SAHARA_NO_ACTIVE_IMAGE;
++}
++
++static int sahara_get_firmware(struct sahara_context *ctx, u32 image_id)
++{
++	int ret;
++
++	if (ctx->active_image_id == image_id && ctx->firmware)
++		return 0;
++	if (ctx->active_image_id != SAHARA_NO_ACTIVE_IMAGE) {
++		dev_err(&ctx->mhi_dev->dev, "firmware image %u rejected: %d\n", image_id, -EBUSY);
++		return -EBUSY;
++	}
++	if (image_id >= ARRAY_SIZE(sdx55_firmware) || !sdx55_firmware[image_id]) {
++		dev_err(&ctx->mhi_dev->dev, "firmware image %u rejected: %d\n", image_id, -ENOENT);
++		return -ENOENT;
++	}
++
++	ret = firmware_request_nowarn(&ctx->firmware,
++				      sdx55_firmware[image_id], &ctx->mhi_dev->dev);
++	if (ret) {
++		dev_err(&ctx->mhi_dev->dev, "firmware image %u request failed: %d\n",
++			image_id, ret);
++		return ret;
++	}
++	ctx->active_image_id = image_id;
++
++	return 0;
++}
++
++static int sahara_queue_control(struct sahara_context *ctx, u32 command,
++				size_t length)
++{
++	struct sahara_header *header = ctx->control_buf;
++
++	memset(header, 0, length);
++	header->cmd = cpu_to_le32(command);
++	header->length = cpu_to_le32(length);
++
++	return mhi_queue_buf(ctx->mhi_dev, DMA_TO_DEVICE, header, length, MHI_EOT);
++}
++
++static void sahara_finish_read(struct sahara_context *ctx, int error)
++{
++	if (error)
++		dev_err(&ctx->mhi_dev->dev, "Sahara read failed for image %u: %d\n",
++			ctx->active_image_id, error);
++	ctx->read_in_progress = false;
++	ctx->read_remaining = 0;
++	atomic_set(&ctx->tx_batch, 0);
++	if (error)
++		sahara_release_firmware(ctx);
++}
++
++static void sahara_send_read_batch(struct work_struct *work)
++{
++	struct sahara_context *ctx = container_of(work, struct sahara_context, tx_work);
++	int available, batch, i, ret;
++
++	ret = atomic_xchg(&ctx->tx_error, 0);
++	if (ret) {
++		sahara_finish_read(ctx, ret);
++		return;
++	}
++	if (!ctx->read_in_progress || !ctx->read_remaining)
++		return;
++
++	available = mhi_get_free_desc_count(ctx->mhi_dev, DMA_TO_DEVICE);
++	batch = min_t(int, SAHARA_TX_BATCH_BUFFERS, available);
++	batch = min_t(int, batch,
++		      DIV_ROUND_UP(ctx->read_remaining, SAHARA_PACKET_MAX_SIZE));
++	if (batch <= 0) {
++		sahara_finish_read(ctx, -EBUSY);
++		return;
++	}
++
++	atomic_set(&ctx->tx_batch, batch);
++	for (i = 0; i < batch; i++) {
++		size_t chunk = min_t(size_t, ctx->read_remaining,
++				     SAHARA_PACKET_MAX_SIZE);
++		enum mhi_flags flags = i == batch - 1 ? MHI_EOT : MHI_CHAIN;
++
++		memcpy(ctx->tx_buf[i], ctx->firmware->data + ctx->read_offset, chunk);
++		ret = mhi_queue_buf(ctx->mhi_dev, DMA_TO_DEVICE, ctx->tx_buf[i],
++				    chunk, flags);
++		if (ret) {
++			atomic_set(&ctx->tx_batch, 0);
++			sahara_finish_read(ctx, ret);
++			return;
++		}
++		ctx->read_offset += chunk;
++		ctx->read_remaining -= chunk;
++	}
++}
++
++static int sahara_start_read(struct sahara_context *ctx, u32 image_id,
++			     u64 offset, u64 length)
++{
++	u64 end;
++	int ret;
++
++	if (ctx->read_in_progress || !length || length > SAHARA_TRANSFER_MAX_SIZE ||
++	    check_add_overflow(offset, length, &end)) {
++		dev_err(&ctx->mhi_dev->dev, "firmware image %u read rejected: %d\n", image_id, -EINVAL);
++		return -EINVAL;
++	}
++	ret = sahara_get_firmware(ctx, image_id);
++	if (ret)
++		return ret;
++	if (end > ctx->firmware->size) {
++		dev_err(&ctx->mhi_dev->dev, "firmware image %u read rejected: %d\n", image_id, -EINVAL);
++		sahara_release_firmware(ctx);
++		return -EINVAL;
++	}
++
++	ctx->read_offset = offset;
++	ctx->read_remaining = length;
++	ctx->read_in_progress = true;
++	schedule_work(&ctx->tx_work);
++
++	return 0;
++}
++
++static void sahara_process_rx(struct work_struct *work)
++{
++	struct sahara_context *ctx = container_of(work, struct sahara_context, rx_work);
++	struct sahara_header *header = ctx->rx_buf;
++	u32 command, packet_len;
++	int ret = 0;
++
++	if (ctx->rx_len < sizeof(*header)) {
++		dev_err(&ctx->mhi_dev->dev, "short Sahara packet: %zu bytes\n", ctx->rx_len);
++		goto requeue;
++	}
++	command = le32_to_cpu(header->cmd);
++	packet_len = le32_to_cpu(header->length);
++	if (packet_len > ctx->rx_len || packet_len < sizeof(*header)) {
++		dev_err(&ctx->mhi_dev->dev, "invalid Sahara packet %u length: %u\n",
++			command, packet_len);
++		goto requeue;
++	}
++
++	switch (command) {
++	case SAHARA_HELLO_CMD: {
++		struct sahara_hello *hello = ctx->rx_buf;
++		struct sahara_hello_resp *response = ctx->control_buf;
++		u32 mode;
++
++		if (packet_len != SAHARA_HELLO_LENGTH || ctx->rx_len < packet_len) {
++			ret = -EPROTO;
++			break;
++		}
++		mode = le32_to_cpu(hello->mode);
++		if (le32_to_cpu(hello->version) < 1 ||
++		    mode > SAHARA_MODE_IMAGE_TX_COMPLETE) {
++			ret = -EPROTONOSUPPORT;
++			break;
++		}
++		memset(response, 0, sizeof(*response));
++		response->header.cmd = cpu_to_le32(SAHARA_HELLO_RESP_CMD);
++		response->header.length = cpu_to_le32(sizeof(*response));
++		response->version = cpu_to_le32(SAHARA_VERSION);
++		response->version_compat = cpu_to_le32(1);
++		response->status = 0;
++		response->mode = cpu_to_le32(mode);
++		ret = mhi_queue_buf(ctx->mhi_dev, DMA_TO_DEVICE, response,
++				    sizeof(*response), MHI_EOT);
++		break;
++	}
++	case SAHARA_READ_DATA_CMD: {
++		struct sahara_read_data *request = ctx->rx_buf;
++
++		if (packet_len != SAHARA_READ_DATA_LENGTH || ctx->rx_len < packet_len) {
++			ret = -EPROTO;
++			break;
++		}
++		ret = sahara_start_read(ctx, le32_to_cpu(request->image_id),
++					le32_to_cpu(request->offset),
++					le32_to_cpu(request->length));
++		break;
++	}
++	case SAHARA_READ_DATA64_CMD: {
++		struct sahara_read_data64 *request = ctx->rx_buf;
++
++		if (packet_len != SAHARA_READ_DATA64_LENGTH || ctx->rx_len < packet_len) {
++			ret = -EPROTO;
++			break;
++		}
++		ret = sahara_start_read(ctx, le32_to_cpu(request->image_id),
++					le64_to_cpu(request->offset),
++					le64_to_cpu(request->length));
++		break;
++	}
++	case SAHARA_END_OF_IMAGE_CMD: {
++		struct sahara_end_of_image *eoi = ctx->rx_buf;
++		u32 image_id;
++
++		if (packet_len != SAHARA_END_OF_IMAGE_LENGTH || ctx->rx_len < packet_len) {
++			ret = -EPROTO;
++			break;
++		}
++		image_id = le32_to_cpu(eoi->image_id);
++		if (ctx->active_image_id != image_id || ctx->read_in_progress) {
++			ret = -EINVAL;
++			dev_err(&ctx->mhi_dev->dev, "EOI image %u rejected: %d\n",
++				image_id, ret);
++			break;
++		}
++		if (le32_to_cpu(eoi->status)) {
++			ret = -EIO;
++			dev_err(&ctx->mhi_dev->dev, "EOI image %u reported status: %u\n",
++				image_id, le32_to_cpu(eoi->status));
++			sahara_release_firmware(ctx);
++			break;
++		}
++		sahara_release_firmware(ctx);
++		ret = sahara_queue_control(ctx, SAHARA_DONE_CMD, SAHARA_DONE_LENGTH);
++		break;
++	}
++	case SAHARA_DONE_RESP_CMD:
++		if (packet_len != SAHARA_DONE_LENGTH) {
++			ret = -EPROTO;
++			break;
++		}
++		break;
++	case SAHARA_DONE_CMD:
++		if (packet_len != SAHARA_DONE_LENGTH) {
++			ret = -EPROTO;
++			break;
++		}
++		ret = sahara_queue_control(ctx, SAHARA_DONE_RESP_CMD, SAHARA_DONE_LENGTH);
++		break;
++	default:
++		dev_err(&ctx->mhi_dev->dev, "unsupported Sahara command %u\n", command);
++		ret = -EOPNOTSUPP;
++		break;
++	}
++	if (ret)
++		dev_err(&ctx->mhi_dev->dev, "Sahara command %u failed: %d\n", command, ret);
++
++requeue:
++	ret = mhi_queue_buf(ctx->mhi_dev, DMA_FROM_DEVICE, ctx->rx_buf,
++			    SAHARA_PACKET_MAX_SIZE, MHI_EOT);
++	if (ret)
++		dev_err(&ctx->mhi_dev->dev, "Sahara receive requeue failed: %d\n", ret);
++}
++
++static int sahara_probe(struct mhi_device *mhi_dev,
++			const struct mhi_device_id *id)
++{
++	struct sahara_context *ctx;
++	struct pci_dev *pdev;
++	int ret, i;
++
++	if (!of_machine_is_compatible("oneplus,instantnoodle"))
++		return -ENODEV;
++	pdev = to_pci_dev(mhi_dev->mhi_cntrl->cntrl_dev);
++	if (pdev->vendor != 0x17cb || pdev->device != 0x0306 ||
++	    pdev->subsystem_vendor != 0x17cb || pdev->subsystem_device != 0x010c)
++		return -ENODEV;
++
++	ctx = devm_kzalloc(&mhi_dev->dev, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++	ctx->mhi_dev = mhi_dev;
++	ctx->active_image_id = SAHARA_NO_ACTIVE_IMAGE;
++	ctx->rx_buf = devm_kmalloc(&mhi_dev->dev, SAHARA_PACKET_MAX_SIZE, GFP_KERNEL);
++	ctx->control_buf = devm_kmalloc(&mhi_dev->dev, SAHARA_PACKET_MAX_SIZE, GFP_KERNEL);
++	if (!ctx->rx_buf || !ctx->control_buf)
++		return -ENOMEM;
++	for (i = 0; i < SAHARA_TX_BATCH_BUFFERS; i++) {
++		ctx->tx_buf[i] = devm_kmalloc(&mhi_dev->dev,
++					     SAHARA_PACKET_MAX_SIZE, GFP_KERNEL);
++		if (!ctx->tx_buf[i])
++			return -ENOMEM;
++	}
++	INIT_WORK(&ctx->rx_work, sahara_process_rx);
++	INIT_WORK(&ctx->tx_work, sahara_send_read_batch);
++	atomic_set(&ctx->tx_batch, 0);
++	atomic_set(&ctx->tx_error, 0);
++	dev_set_drvdata(&mhi_dev->dev, ctx);
++
++	ret = mhi_prepare_for_transfer(mhi_dev);
++	if (ret)
++		return ret;
++	ret = mhi_queue_buf(mhi_dev, DMA_FROM_DEVICE, ctx->rx_buf,
++			    SAHARA_PACKET_MAX_SIZE, MHI_EOT);
++	if (ret)
++		mhi_unprepare_from_transfer(mhi_dev);
++
++	return ret;
++}
++
++static void sahara_remove(struct mhi_device *mhi_dev)
++{
++	struct sahara_context *ctx = dev_get_drvdata(&mhi_dev->dev);
++
++	cancel_work_sync(&ctx->rx_work);
++	cancel_work_sync(&ctx->tx_work);
++	mhi_unprepare_from_transfer(mhi_dev);
++	sahara_release_firmware(ctx);
++}
++
++static void sahara_ul_xfer_cb(struct mhi_device *mhi_dev,
++			      struct mhi_result *result)
++{
++	struct sahara_context *ctx = dev_get_drvdata(&mhi_dev->dev);
++	bool data_buffer = false;
++	int i;
++
++	for (i = 0; i < SAHARA_TX_BATCH_BUFFERS; i++) {
++		if (result->buf_addr == ctx->tx_buf[i]) {
++			data_buffer = true;
++			break;
++		}
++	}
++	if (!data_buffer) {
++		if (result->transaction_status)
++			dev_err(&mhi_dev->dev, "Sahara control transfer failed: %d\n",
++				result->transaction_status);
++		return;
++	}
++	if (result->transaction_status) {
++		atomic_set(&ctx->tx_error, result->transaction_status);
++		schedule_work(&ctx->tx_work);
++		return;
++	}
++	if (atomic_read(&ctx->tx_batch) > 0 && atomic_dec_and_test(&ctx->tx_batch)) {
++		if (READ_ONCE(ctx->read_remaining))
++			schedule_work(&ctx->tx_work);
++		else
++			sahara_finish_read(ctx, 0);
++	}
++}
++
++static void sahara_dl_xfer_cb(struct mhi_device *mhi_dev,
++			      struct mhi_result *result)
++{
++	struct sahara_context *ctx = dev_get_drvdata(&mhi_dev->dev);
++
++	if (result->transaction_status) {
++		dev_err(&mhi_dev->dev, "Sahara receive failed: %d\n",
++			result->transaction_status);
++		return;
++	}
++	ctx->rx_len = result->bytes_xferd;
++	schedule_work(&ctx->rx_work);
++}
++
++static const struct mhi_device_id sahara_match[] = {
++	{ .chan = "OP8_SAHARA" },
++	{},
++};
++MODULE_DEVICE_TABLE(mhi, sahara_match);
++
++static struct mhi_driver sahara_driver = {
++	.id_table = sahara_match,
++	.probe = sahara_probe,
++	.remove = sahara_remove,
++	.ul_xfer_cb = sahara_ul_xfer_cb,
++	.dl_xfer_cb = sahara_dl_xfer_cb,
++	.driver = {
++		.name = "mhi_oneplus_x55_sahara",
++	},
++};
++module_mhi_driver(sahara_driver);
++
++MODULE_DESCRIPTION("OnePlus 8 SDX55 read-only Sahara firmware loader");
++MODULE_LICENSE("GPL");
