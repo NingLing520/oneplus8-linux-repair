@@ -4,7 +4,7 @@ set -eu
 
 release=$(uname -r)
 case "$release" in
-    6.16.7-op8-x55|6.16.7-op8-x55-sahara|6.16.7-op8-x55-sahara-hello|6.16.7-op8-x55-sahara-resume) ;;
+    6.16.7-op8-x55|6.16.7-op8-x55-sahara|6.16.7-op8-x55-sahara-hello|6.16.7-op8-x55-sahara-resume|6.16.7-op8-x55-sahara-efs) ;;
     *) exit 1 ;;
 esac
 tr '\000' '\n' </proc/device-tree/compatible | grep -qx 'oneplus,instantnoodle' || exit 1
@@ -63,7 +63,11 @@ probe_timeout=40
 trace_instance=
 set -- instantnoodle_sdx55_firmware=1
 if [ "$release" != 6.16.7-op8-x55 ]; then
-    /usr/sbin/modprobe mhi_oneplus_x55_sahara ||
+    if [ "$release" = 6.16.7-op8-x55-sahara-efs ]; then
+        /usr/sbin/modprobe mhi_oneplus_x55_sahara local_efs=1
+    else
+        /usr/sbin/modprobe mhi_oneplus_x55_sahara
+    fi ||
         { phase 'Sahara firmware service failed to load. Stopping.'; exit 1; }
     set -- "$@" instantnoodle_sdx55_sahara=1
     probe_timeout=140

@@ -8,7 +8,7 @@ index da5cd0c..664ed02 100644
  
 +config MHI_BUS_ONEPLUS_X55_SAHARA
 +	tristate "OnePlus 8 SDX55 Sahara firmware loader"
-+	depends on MHI_BUS && PCI && OF
++	depends on MHI_BUS && PCI && OF && BLOCK
 +	help
 +	  Serve the approved OnePlus 8 SDX55 modem firmware images requested
 +	  over its OP8_SAHARA MHI channel. The driver binds only on the
@@ -33,7 +33,7 @@ new file mode 100644
 index 0000000..80e851b
 --- /dev/null
 +++ b/drivers/bus/mhi/host/oneplus_x55_sahara.c
-@@ -0,0 +1,658 @@
+@@ -0,0 +1,782 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * OnePlus 8 SDX55 Sahara firmware loader.
@@ -43,7 +43,11 @@ index 0000000..80e851b
 + * image set. It draws on the public Sahara protocol and Linux QAIC patterns.
 + */
 +
++#include <linux/blkdev.h>
++#include <linux/file.h>
 +#include <linux/firmware.h>
++#include <linux/fs.h>
++#include <linux/sizes.h>
 +#include <linux/mhi.h>
 +#include <linux/mutex.h>
 +#include <linux/limits.h>
@@ -130,6 +134,17 @@ index 0000000..80e851b
 +	__le32 status;
 +} __packed;
 +
++static bool local_efs;
++module_param(local_efs, bool, 0444);
++MODULE_PARM_DESC(local_efs, "Permit read-only boot access to this OnePlus 8's modem EFS");
++
++static const char * const sdx55_efs[] = {
++	[16] = "mdm1m9kefs1",
++	[17] = "mdm1m9kefs2",
++	[20] = "mdm1m9kefs3",
++};
++static struct file *sdx55_efs_files[ARRAY_SIZE(sdx55_efs)];
++
 +static const char * const sdx55_firmware[43] = {
 +	[6] = "qcom/instantnoodle/sdx55m/apps.mbn",
 +	[8] = "qcom/instantnoodle/sdx55m/qdsp6sw.mbn",
@@ -158,6 +173,8 @@ index 0000000..80e851b
 +	void *tx_buf[SAHARA_TX_BATCH_BUFFERS];
 +	size_t rx_len;
 +	const struct firmware *firmware;
++	struct file *efs;
++	bool used_efs;
 +	u32 active_image_id;
 +	size_t read_offset;
 +	size_t read_remaining;
@@ -177,18 +194,59 @@ index 0000000..80e851b
 +	if (ctx->firmware)
 +		release_firmware(ctx->firmware);
 +	ctx->firmware = NULL;
++	if (ctx->efs)
++		fput(ctx->efs);
++	ctx->efs = NULL;
 +	ctx->active_image_id = SAHARA_NO_ACTIVE_IMAGE;
++}
++
++static struct file * __init sahara_open_local_efs(const char *label)
++{
++	struct block_device *bdev;
++	struct file *file;
++	char path[64];
++
++	snprintf(path, sizeof(path), "/dev/disk/by-partlabel/%s", label);
++	file = filp_open(path, O_RDONLY, 0);
++	if (IS_ERR(file))
++		return file;
++	if (!S_ISBLK(file_inode(file)->i_mode))
++		goto reject;
++	bdev = file_bdev(file);
++	if (!bdev_is_partition(bdev) || !bdev->bd_meta_info ||
++	    strncmp((const char *)bdev->bd_meta_info->volname, label,
++		    sizeof(bdev->bd_meta_info->volname)) ||
++	    bdev_nr_bytes(bdev) != SZ_2M)
++		goto reject;
++
++	return file;
++reject:
++	fput(file);
++	return ERR_PTR(-EINVAL);
 +}
 +
 +static int sahara_get_firmware(struct sahara_context *ctx, u32 image_id)
 +{
 +	int ret;
 +
-+	if (ctx->active_image_id == image_id && ctx->firmware)
++	if (ctx->active_image_id == image_id && (ctx->firmware || ctx->efs))
 +		return 0;
 +	if (ctx->active_image_id != SAHARA_NO_ACTIVE_IMAGE) {
 +		dev_err(&ctx->mhi_dev->dev, "firmware image %u rejected: %d\n", image_id, -EBUSY);
 +		return -EBUSY;
++	}
++	if (image_id < ARRAY_SIZE(sdx55_efs) && sdx55_efs[image_id]) {
++		if (!sdx55_efs_files[image_id]) {
++			dev_err(&ctx->mhi_dev->dev, "Sahara local EFS image %u is disabled\n",
++				image_id);
++			return -EACCES;
++		}
++		ctx->efs = get_file(sdx55_efs_files[image_id]);
++		ctx->used_efs = true;
++		ctx->active_image_id = image_id;
++		dev_info(&ctx->mhi_dev->dev, "Sahara serving local EFS image %u read-only\n",
++			 image_id);
++		return 0;
 +	}
 +	if (image_id >= ARRAY_SIZE(sdx55_firmware) || !sdx55_firmware[image_id]) {
 +		dev_err(&ctx->mhi_dev->dev, "firmware image %u rejected: %d\n", image_id, -ENOENT);
@@ -323,7 +381,19 @@ index 0000000..80e851b
 +				     SAHARA_PACKET_MAX_SIZE);
 +		enum mhi_flags flags = i == batch - 1 ? MHI_EOT : MHI_CHAIN;
 +
-+		memcpy(ctx->tx_buf[i], ctx->firmware->data + ctx->read_offset, chunk);
++		if (ctx->efs) {
++			loff_t position = ctx->read_offset;
++			ssize_t count;
++
++			count = kernel_read(ctx->efs, ctx->tx_buf[i], chunk, &position);
++			if (count != (ssize_t)chunk) {
++				ctx->tx_waiting = false;
++				sahara_finish_read(ctx, count < 0 ? count : -EIO);
++				goto unlock;
++			}
++		} else {
++			memcpy(ctx->tx_buf[i], ctx->firmware->data + ctx->read_offset, chunk);
++		}
 +		ret = mhi_queue_buf(ctx->mhi_dev, DMA_TO_DEVICE, ctx->tx_buf[i],
 +				    chunk, flags);
 +		if (ret) {
@@ -353,7 +423,7 @@ index 0000000..80e851b
 +	ret = sahara_get_firmware(ctx, image_id);
 +	if (ret)
 +		return ret;
-+	if (end > ctx->firmware->size) {
++	if (end > (ctx->efs ? SZ_2M : ctx->firmware->size)) {
 +		dev_err(&ctx->mhi_dev->dev, "firmware image %u read rejected: %d\n", image_id, -EINVAL);
 +		sahara_release_firmware(ctx);
 +		return -EINVAL;
@@ -609,6 +679,7 @@ index 0000000..80e851b
 +static void sahara_remove(struct mhi_device *mhi_dev)
 +{
 +	struct sahara_context *ctx = dev_get_drvdata(&mhi_dev->dev);
++	int i;
 +
 +	WRITE_ONCE(ctx->stopping, true);
 +	cancel_work_sync(&ctx->rx_work);
@@ -617,6 +688,9 @@ index 0000000..80e851b
 +	/* Drain callbacks that raced with the stopping flag before unprepare. */
 +	cancel_work_sync(&ctx->rx_work);
 +	cancel_work_sync(&ctx->tx_work);
++	if (ctx->used_efs)
++		for (i = 0; i < SAHARA_TX_BATCH_BUFFERS; i++)
++			memzero_explicit(ctx->tx_buf[i], SAHARA_PACKET_MAX_SIZE);
 +	sahara_release_firmware(ctx);
 +}
 +
@@ -688,7 +762,57 @@ index 0000000..80e851b
 +		.name = "mhi_oneplus_x55_sahara",
 +	},
 +};
-+module_mhi_driver(sahara_driver);
++static void sahara_close_local_efs(void)
++{
++	int id;
++
++	for (id = 0; id < ARRAY_SIZE(sdx55_efs_files); id++) {
++		if (sdx55_efs_files[id])
++			fput(sdx55_efs_files[id]);
++		sdx55_efs_files[id] = NULL;
++	}
++}
++
++static int __init sahara_init(void)
++{
++	int id, ret;
++
++	if (local_efs) {
++		if (!of_machine_is_compatible("oneplus,instantnoodle"))
++			return -ENODEV;
++
++		/* Resolve the trusted by-label paths in the module loader's root. */
++		for (id = 0; id < ARRAY_SIZE(sdx55_efs); id++) {
++			struct file *file;
++
++			if (!sdx55_efs[id])
++				continue;
++			file = sahara_open_local_efs(sdx55_efs[id]);
++			if (IS_ERR(file)) {
++				ret = PTR_ERR(file);
++				pr_err("OnePlus 8 Sahara: local EFS image %d unavailable: %d\n",
++				       id, ret);
++				goto close;
++			}
++			sdx55_efs_files[id] = file;
++		}
++	}
++
++	ret = mhi_driver_register(&sahara_driver);
++	if (!ret)
++		return 0;
++close:
++	sahara_close_local_efs();
++	return ret;
++}
++module_init(sahara_init);
++
++static void __exit sahara_exit(void)
++{
++	mhi_driver_unregister(&sahara_driver);
++	sahara_close_local_efs();
++}
++module_exit(sahara_exit);
 +
 +MODULE_DESCRIPTION("OnePlus 8 SDX55 read-only Sahara firmware loader");
 +MODULE_LICENSE("GPL");
