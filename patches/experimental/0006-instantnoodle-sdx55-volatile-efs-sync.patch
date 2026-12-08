@@ -1,0 +1,308 @@
+diff --git a/drivers/bus/mhi/host/oneplus_x55_sahara.c b/drivers/bus/mhi/host/oneplus_x55_sahara.c
+index 8dd67d2..3ed8699 100644
+--- a/drivers/bus/mhi/host/oneplus_x55_sahara.c
++++ b/drivers/bus/mhi/host/oneplus_x55_sahara.c
+@@ -21,6 +21,7 @@
+ #include <linux/overflow.h>
+ #include <linux/slab.h>
+ #include <linux/workqueue.h>
++#include <linux/unaligned.h>
+ 
+ #define SAHARA_HELLO_CMD		1
+ #define SAHARA_HELLO_RESP_CMD		2
+@@ -28,6 +29,12 @@
+ #define SAHARA_END_OF_IMAGE_CMD		4
+ #define SAHARA_DONE_CMD			5
+ #define SAHARA_DONE_RESP_CMD		6
++#define SAHARA_RESET_CMD		7
++#define SAHARA_RESET_RESP_CMD		8
++#define SAHARA_MEM_DEBUG_CMD		9
++#define SAHARA_MEM_READ_CMD		0x0a
++#define SAHARA_MEM_DEBUG64_CMD		0x10
++#define SAHARA_MEM_READ64_CMD		0x11
+ #define SAHARA_CMD_READY		0x0b
+ #define SAHARA_SWITCH_MODE_CMD		0x0c
+ #define SAHARA_READ_DATA64_CMD		0x12
+@@ -48,7 +55,17 @@
+ #define SAHARA_MIN_VERSION		1
+ #define SAHARA_MODE_IMAGE_TX_PENDING	0
+ #define SAHARA_MODE_IMAGE_TX_COMPLETE	1
++#define SAHARA_MODE_MEMORY_DEBUG	2
+ #define SAHARA_MODE_COMMAND		3
++#define SAHARA_SYNC_ENTRIES		3
++#define SAHARA_SYNC_TABLE_BYTES	(SAHARA_SYNC_ENTRIES * 64)
++
++enum sahara_sync_state {
++	SAHARA_SYNC_IDLE,
++	SAHARA_SYNC_TABLE,
++	SAHARA_SYNC_DATA,
++	SAHARA_SYNC_FINISH,
++};
+ 
+ struct sahara_header {
+ 	__le32 cmd;
+@@ -151,6 +168,17 @@ struct sahara_context {
+ 	bool requested_image_mode;
+ 	bool stopping;
+ 	bool tx_waiting;
++	bool efs_channel;
++	bool sync_hello;
++	bool sync_wide;
++	enum sahara_sync_state sync_state;
++	u8 sync_table[SAHARA_SYNC_TABLE_BYTES];
++	size_t sync_received;
++	size_t sync_expected;
++	unsigned int sync_count;
++	unsigned int sync_index;
++	size_t sync_offset;
++	u64 sync_address[SAHARA_SYNC_ENTRIES];
+ };
+ 
+ static void sahara_release_firmware(struct sahara_context *ctx)
+@@ -401,6 +429,169 @@ static int sahara_start_read(struct sahara_context *ctx, u32 image_id,
+ 	return 0;
+ }
+ 
++static int sahara_sync_read(struct sahara_context *ctx, u64 address, size_t size)
++{
++	u8 *buffer = sahara_get_control_buf(ctx);
++	unsigned int i, length = ctx->sync_wide ? 24 : 16;
++	int ret;
++
++	if (!buffer)
++		return -EBUSY;
++	put_unaligned_le32(ctx->sync_wide ? SAHARA_MEM_READ64_CMD :
++					   SAHARA_MEM_READ_CMD, buffer);
++	put_unaligned_le32(length, buffer + 4);
++	if (ctx->sync_wide) {
++		put_unaligned_le64(address, buffer + 8);
++		put_unaligned_le64(size, buffer + 16);
++	} else {
++		put_unaligned_le32(address, buffer + 8);
++		put_unaligned_le32(size, buffer + 12);
++	}
++
++	ret = mhi_queue_buf(ctx->mhi_dev, DMA_TO_DEVICE, buffer, length, MHI_EOT);
++	if (ret)
++		for (i = 0; i < SAHARA_CONTROL_BUFFERS; i++)
++			if (ctx->control_buf[i] == buffer)
++				atomic_set(&ctx->control_busy[i], 0);
++	if (!ret) {
++		ctx->sync_expected = size;
++		ctx->sync_received = 0;
++	}
++	return ret;
++}
++
++static int sahara_sync_read_next(struct sahara_context *ctx)
++{
++	size_t remaining = SZ_2M - ctx->sync_offset;
++
++	return sahara_sync_read(ctx, ctx->sync_address[ctx->sync_index] +
++			       ctx->sync_offset, min_t(size_t, remaining, SZ_32K));
++}
++
++static int sahara_sync_parse_table(struct sahara_context *ctx)
++{
++	const size_t entry_size = ctx->sync_wide ? 64 : 52;
++	unsigned int index;
++
++	ctx->sync_count = ctx->sync_expected / entry_size;
++	for (index = 0; index < ctx->sync_count; index++) {
++		const u8 *entry = ctx->sync_table + index * entry_size;
++		u64 address = ctx->sync_wide ? get_unaligned_le64(entry + 8) :
++					      get_unaligned_le32(entry + 4);
++		u64 size = ctx->sync_wide ? get_unaligned_le64(entry + 16) :
++					   get_unaligned_le32(entry + 8);
++		u64 end;
++
++		/* The dedicated EFS channel carries this board's 2 MiB images. */
++		if (size != SZ_2M || !address || check_add_overflow(address, size - 1, &end) ||
++		    (!ctx->sync_wide && end > U32_MAX))
++			return -EPROTO;
++		ctx->sync_address[index] = address;
++	}
++	ctx->sync_state = SAHARA_SYNC_DATA;
++	ctx->sync_index = 0;
++	ctx->sync_offset = 0;
++	return sahara_sync_read_next(ctx);
++}
++
++static int sahara_sync_payload(struct sahara_context *ctx)
++{
++	size_t received = ctx->rx_len;
++	int ret;
++
++	if (!received || received > ctx->sync_expected - ctx->sync_received)
++		return -EMSGSIZE;
++	if (ctx->sync_state == SAHARA_SYNC_TABLE)
++		memcpy(ctx->sync_table + ctx->sync_received, ctx->rx_buf, received);
++
++	ctx->sync_received += received;
++	if (ctx->sync_received != ctx->sync_expected)
++		return 0;
++
++	if (ctx->sync_state == SAHARA_SYNC_TABLE) {
++		ret = sahara_sync_parse_table(ctx);
++		memzero_explicit(ctx->sync_table, sizeof(ctx->sync_table));
++		return ret;
++	}
++
++	ctx->sync_offset += ctx->sync_expected;
++	if (ctx->sync_offset == SZ_2M) {
++		ctx->sync_offset = 0;
++		ctx->sync_index++;
++	}
++	if (ctx->sync_index < ctx->sync_count)
++		return sahara_sync_read_next(ctx);
++
++	/* In memory-debug mode this closes the Sahara session on this channel. */
++	ctx->sync_state = SAHARA_SYNC_FINISH;
++	return sahara_queue_control(ctx, SAHARA_RESET_CMD, sizeof(struct sahara_header));
++}
++
++static int sahara_sync_process(struct sahara_context *ctx)
++{
++	struct sahara_hello *hello = ctx->rx_buf;
++	const u8 *buffer = ctx->rx_buf;
++	u32 command, size;
++	u64 address, length, end;
++	unsigned int entry_size;
++
++	if (ctx->sync_state == SAHARA_SYNC_TABLE || ctx->sync_state == SAHARA_SYNC_DATA)
++		return sahara_sync_payload(ctx);
++
++	if (ctx->rx_len < sizeof(struct sahara_header))
++		return -EPROTO;
++
++	command = get_unaligned_le32(buffer);
++	size = get_unaligned_le32(buffer + 4);
++	if (size != ctx->rx_len)
++		return -EMSGSIZE;
++
++	if (command == SAHARA_HELLO_CMD) {
++		u32 version, compatible;
++		int ret;
++
++		if (size != SAHARA_HELLO_LENGTH ||
++		    le32_to_cpu(hello->mode) != SAHARA_MODE_MEMORY_DEBUG)
++			return -EPROTO;
++		version = min_t(u32, le32_to_cpu(hello->version), SAHARA_VERSION);
++		compatible = le32_to_cpu(hello->version_compat);
++		if (version < SAHARA_MIN_VERSION || compatible > version)
++			return -EPROTONOSUPPORT;
++		ret = sahara_queue_hello(ctx, version, SAHARA_MODE_MEMORY_DEBUG);
++		ctx->sync_state = SAHARA_SYNC_IDLE;
++		ctx->sync_hello = !ret;
++		return ret;
++	}
++
++	if (command == SAHARA_RESET_RESP_CMD && ctx->sync_state == SAHARA_SYNC_FINISH &&
++	    size == sizeof(struct sahara_header)) {
++		ctx->sync_state = SAHARA_SYNC_IDLE;
++		ctx->sync_hello = false;
++		dev_info(&ctx->mhi_dev->dev, "Sahara runtime EFS sync completed in memory\n");
++		return 0;
++	}
++
++	if (ctx->sync_state != SAHARA_SYNC_IDLE || !ctx->sync_hello)
++		return -EPROTO;
++	if (command != SAHARA_MEM_DEBUG_CMD && command != SAHARA_MEM_DEBUG64_CMD)
++		return -EOPNOTSUPP;
++	ctx->sync_wide = command == SAHARA_MEM_DEBUG64_CMD;
++	if (size != (ctx->sync_wide ? 24 : 16))
++		return -EMSGSIZE;
++	address = ctx->sync_wide ? get_unaligned_le64(buffer + 8) :
++				   get_unaligned_le32(buffer + 8);
++	length = ctx->sync_wide ? get_unaligned_le64(buffer + 16) :
++				  get_unaligned_le32(buffer + 12);
++	entry_size = ctx->sync_wide ? 64 : 52;
++	if (!address || !length || length > entry_size * SAHARA_SYNC_ENTRIES ||
++	    length % entry_size || check_add_overflow(address, length - 1, &end) ||
++	    (!ctx->sync_wide && end > U32_MAX))
++		return -EPROTO;
++	ctx->sync_state = SAHARA_SYNC_TABLE;
++	dev_info(&ctx->mhi_dev->dev, "Sahara runtime EFS sync requested\n");
++	return sahara_sync_read(ctx, address, length);
++}
++
+ static void sahara_process_rx(struct work_struct *work)
+ {
+ 	struct sahara_context *ctx = container_of(work, struct sahara_context, rx_work);
+@@ -411,6 +602,20 @@ static void sahara_process_rx(struct work_struct *work)
+ 	mutex_lock(&ctx->lock);
+ 	if (READ_ONCE(ctx->stopping) || ctx->transport_failed)
+ 		goto unlock_rx;
++	if (ctx->efs_channel || READ_ONCE(ctx->mhi_dev->mhi_cntrl->ee) == MHI_EE_AMSS) {
++		if (!local_efs)
++			goto requeue;
++		ret = ctx->rx_len <= SAHARA_PACKET_MAX_SIZE ? sahara_sync_process(ctx) : -EMSGSIZE;
++		if (ret) {
++			memzero_explicit(ctx->sync_table, sizeof(ctx->sync_table));
++			ctx->sync_state = SAHARA_SYNC_IDLE;
++			ctx->sync_hello = false;
++			dev_warn_ratelimited(&ctx->mhi_dev->dev,
++					     "Sahara runtime EFS sync stopped: %d\n", ret);
++		}
++		memzero_explicit(ctx->rx_buf, min_t(size_t, ctx->rx_len, SAHARA_PACKET_MAX_SIZE));
++		goto requeue;
++	}
+ 	/* The reply can arrive before queued TX work runs on another CPU. */
+ 	if (ctx->read_in_progress && ctx->tx_waiting && !ctx->read_remaining &&
+ 	    !atomic_read(&ctx->tx_batch) && !atomic_read(&ctx->tx_error)) {
+@@ -605,6 +810,7 @@ static int sahara_probe(struct mhi_device *mhi_dev,
+ 	if (!ctx)
+ 		return -ENOMEM;
+ 	ctx->mhi_dev = mhi_dev;
++	ctx->efs_channel = !strcmp(id->chan, "OP8_EFS_SYNC");
+ 	ctx->active_image_id = SAHARA_NO_ACTIVE_IMAGE;
+ 	ctx->rx_buf = devm_kmalloc(&mhi_dev->dev, SAHARA_PACKET_MAX_SIZE, GFP_KERNEL);
+ 	if (!ctx->rx_buf)
+@@ -652,6 +858,8 @@ static void sahara_remove(struct mhi_device *mhi_dev)
+ 	/* Drain callbacks that raced with the stopping flag before unprepare. */
+ 	cancel_work_sync(&ctx->rx_work);
+ 	cancel_work_sync(&ctx->tx_work);
++	memzero_explicit(ctx->rx_buf, SAHARA_PACKET_MAX_SIZE);
++	memzero_explicit(ctx->sync_table, sizeof(ctx->sync_table));
+ 	if (ctx->used_efs)
+ 		for (i = 0; i < SAHARA_TX_BATCH_BUFFERS; i++)
+ 			memzero_explicit(ctx->tx_buf[i], SAHARA_PACKET_MAX_SIZE);
+@@ -712,6 +920,7 @@ static void sahara_dl_xfer_cb(struct mhi_device *mhi_dev,
+ 
+ static const struct mhi_device_id sahara_match[] = {
+ 	{ .chan = "OP8_SAHARA" },
++	{ .chan = "OP8_EFS_SYNC" },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(mhi, sahara_match);
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index 816e067..f177280 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -533,7 +533,7 @@ static const struct mhi_channel_config instantnoodle_sdx55_sahara_channels[] = {
+ 		.num_elements = 128,
+ 		.event_ring = 1,
+ 		.dir = DMA_TO_DEVICE,
+-		.ee_mask = BIT(MHI_EE_SBL),
++		.ee_mask = BIT(MHI_EE_SBL) | BIT(MHI_EE_AMSS),
+ 		.pollcfg = 0,
+ 		.doorbell = MHI_DB_BRST_DISABLE,
+ 		.lpm_notify = false,
+@@ -546,7 +546,7 @@ static const struct mhi_channel_config instantnoodle_sdx55_sahara_channels[] = {
+ 		.num_elements = 128,
+ 		.event_ring = 1,
+ 		.dir = DMA_FROM_DEVICE,
+-		.ee_mask = BIT(MHI_EE_SBL),
++		.ee_mask = BIT(MHI_EE_SBL) | BIT(MHI_EE_AMSS),
+ 		.pollcfg = 0,
+ 		.doorbell = MHI_DB_BRST_DISABLE,
+ 		.lpm_notify = false,
+@@ -555,6 +555,8 @@ static const struct mhi_channel_config instantnoodle_sdx55_sahara_channels[] = {
+ 	},
+ 	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 32, 1),
+ 	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 32, 1),
++	MHI_CHANNEL_CONFIG_UL(10, "OP8_EFS_SYNC", 32, 0),
++	MHI_CHANNEL_CONFIG_DL(11, "OP8_EFS_SYNC", 32, 0),
+ 	MHI_CHANNEL_CONFIG_UL(12, "MBIM", 32, 0),
+ 	MHI_CHANNEL_CONFIG_DL(13, "MBIM", 32, 0),
+ 	MHI_CHANNEL_CONFIG_UL(14, "QMI", 32, 0),

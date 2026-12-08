@@ -4,7 +4,7 @@ set -eu
 
 release=$(uname -r)
 case "$release" in
-    6.16.7-op8-x55|6.16.7-op8-x55-sahara|6.16.7-op8-x55-sahara-hello|6.16.7-op8-x55-sahara-resume|6.16.7-op8-x55-sahara-efs|6.16.7-op8-x55-sahara-runtime|6.16.7-op8-x55-sahara-nv) ;;
+    6.16.7-op8-x55|6.16.7-op8-x55-sahara|6.16.7-op8-x55-sahara-hello|6.16.7-op8-x55-sahara-resume|6.16.7-op8-x55-sahara-efs|6.16.7-op8-x55-sahara-runtime|6.16.7-op8-x55-sahara-nv|6.16.7-op8-x55-sahara-sync) ;;
     *) exit 1 ;;
 esac
 tr '\000' '\n' </proc/device-tree/compatible | grep -qx 'oneplus,instantnoodle' || exit 1
@@ -65,7 +65,8 @@ set -- instantnoodle_sdx55_firmware=1
 if [ "$release" != 6.16.7-op8-x55 ]; then
     if [ "$release" = 6.16.7-op8-x55-sahara-efs ] ||
        [ "$release" = 6.16.7-op8-x55-sahara-runtime ] ||
-       [ "$release" = 6.16.7-op8-x55-sahara-nv ]; then
+       [ "$release" = 6.16.7-op8-x55-sahara-nv ] ||
+       [ "$release" = 6.16.7-op8-x55-sahara-sync ]; then
         /usr/sbin/modprobe mhi_oneplus_x55_sahara local_efs=1
     else
         /usr/sbin/modprobe mhi_oneplus_x55_sahara
