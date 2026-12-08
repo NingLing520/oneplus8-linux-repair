@@ -10,3 +10,5 @@
 从 [Actions](https://github.com/NingLing520/oneplus8-linux-repair/actions) 打开成功的运行记录。两个产物分别包含 ARM64 内核、设备树、对应版本的模块、配置差异、构建记录和 SHA-256 清单。产物是构建组件，手机启动及恢复验证完成后再制作适用的启动包。
 
 [补丁与对照说明](docs/repair.md)记录了第一轮工作及硬件待验证项。上游源码来自 [Xo666/mainline-instantnoodle](https://github.com/Xo666/mainline-instantnoodle)，具体提交见 `source-commit.txt`。内核配置及补丁沿用 GPL-2.0-only。仓库保存公开代码、配置及说明。原厂固件、个人设备备份及现有启动镜像存放在设备所有者本地。
+
+[X55 基带故障与实验补丁](docs/x55.md)单独维护。模拟启动测试覆盖 BinderFS 与 DMA-BUF，切换到真机前仍需验证独立恢复路径。

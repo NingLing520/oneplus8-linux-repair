@@ -1,0 +1,60 @@
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -12,6 +12,7 @@
+ #include <linux/device.h>
+ #include <linux/mhi.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/timer.h>
+@@ -22,6 +23,11 @@
+ #define MHI_POST_RESET_DELAY_MS 2000
+ 
+ #define HEALTH_CHECK_PERIOD (HZ * 2)
++
++static bool instantnoodle_sdx55_firmware;
++module_param(instantnoodle_sdx55_firmware, bool, 0444);
++MODULE_PARM_DESC(instantnoodle_sdx55_firmware,
++		 "Use an experimental host bootstrap on the OnePlus 8 SDX55");
+ 
+ /* PCI VID definitions */
+ #define PCI_VENDOR_ID_THALES	0x1269
+@@ -1245,9 +1251,16 @@
+ 	const struct mhi_controller_config *mhi_cntrl_config;
+ 	struct mhi_pci_device *mhi_pdev;
+ 	struct mhi_controller *mhi_cntrl;
++	bool use_instantnoodle_firmware;
+ 	int err;
+ 
++	use_instantnoodle_firmware = instantnoodle_sdx55_firmware &&
++		info == &mhi_foxconn_sdx55_info &&
++		of_machine_is_compatible("oneplus,instantnoodle");
++
+ 	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
++	if (use_instantnoodle_firmware)
++		dev_info(&pdev->dev, "Using experimental OnePlus 8 SDX55 firmware\n");
+ 
+ 	/* mhi_pdev.mhi_cntrl must be zero-initialized */
+ 	mhi_pdev = devm_kzalloc(&pdev->dev, sizeof(*mhi_pdev), GFP_KERNEL);
+@@ -1263,8 +1276,9 @@
+ 	mhi_cntrl->cntrl_dev = &pdev->dev;
+ 	mhi_cntrl->iova_start = 0;
+ 	mhi_cntrl->iova_stop = (dma_addr_t)DMA_BIT_MASK(info->dma_data_width);
+-	mhi_cntrl->fw_image = info->fw;
+-	mhi_cntrl->edl_image = info->edl;
++	mhi_cntrl->fw_image = use_instantnoodle_firmware ?
++		"qcom/instantnoodle/sdx55m/sbl1.mbn" : info->fw;
++	mhi_cntrl->edl_image = use_instantnoodle_firmware ? NULL : info->edl;
+ 
+ 	mhi_cntrl->read_reg = mhi_pci_read_reg;
+ 	mhi_cntrl->write_reg = mhi_pci_write_reg;
+@@ -1274,7 +1288,7 @@
+ 	mhi_cntrl->mru = info->mru_default;
+ 	mhi_cntrl->name = info->name;
+ 
+-	if (info->edl_trigger)
++	if (info->edl_trigger && !use_instantnoodle_firmware)
+ 		mhi_cntrl->edl_trigger = mhi_pci_generic_edl_trigger;
+ 
+ 	if (info->sideband_wake) {

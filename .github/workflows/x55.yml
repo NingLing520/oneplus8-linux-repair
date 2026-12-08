@@ -1,0 +1,49 @@
+name: OnePlus 8 X55 experiment
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: debian:13-slim
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install kernel build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            bc binutils-aarch64-linux-gnu bison build-essential ca-certificates flex \
+            gcc-aarch64-linux-gnu git libelf-dev libssl-dev patch perl
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check and compile the experimental driver change
+        run: |
+          set -euo pipefail
+          revision=$(<source-commit.txt)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          kernel="$RUNNER_TEMP/kernel"
+          output="$RUNNER_TEMP/build"
+          git init "$kernel"
+          git -C "$kernel" fetch --no-tags --depth=1 \
+            https://github.com/Xo666/mainline-instantnoodle.git "$revision"
+          git -C "$kernel" checkout --detach FETCH_HEAD
+          test "$(git -C "$kernel" rev-parse HEAD)" = "$revision"
+          git -C "$kernel" apply --check "$PWD/patches/experimental/0001-instantnoodle-sdx55-boot.patch"
+          git -C "$kernel" apply "$PWD/patches/experimental/0001-instantnoodle-sdx55-boot.patch"
+          mkdir -p "$output"
+          cp configs/linux-6.16.7-baseline.config "$output/.config"
+          "$kernel/scripts/config" --file "$output/.config" --enable DEBUG_INFO_NONE
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          make -C "$kernel" O="$output" olddefconfig
+          grep -Fx CONFIG_MHI_BUS_PCI_GENERIC=m "$output/.config"
+          make -C "$kernel" O="$output" -j"$(nproc)" modules_prepare
+          make -C "$kernel" O="$output" -j"$(nproc)" drivers/bus/mhi/host/pci_generic.o
+          test -s "$output/drivers/bus/mhi/host/pci_generic.o"
+          aarch64-linux-gnu-readelf -h "$output/drivers/bus/mhi/host/pci_generic.o" | grep -F AArch64
