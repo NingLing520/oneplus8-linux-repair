@@ -18,6 +18,12 @@ MAX_RAMDISK_BYTES = 256 * 1024 * 1024
 RELEASE = re.compile(r"6\.16\.7-op8-(baseline|repaired)")
 NOVATEK_PANEL = "kernel/drivers/gpu/drm/panel/panel-novatek-nt36523.ko"
 ONEPLUS_PANEL = "kernel/drivers/gpu/drm/panel/panel-samsung-amb655uv01.ko"
+WIFI_FIRMWARE = frozenset({
+    "ath11k/QCA6390/hw2.0/amss.bin",
+    "ath11k/QCA6390/hw2.0/board-2.bin",
+    "ath11k/QCA6390/hw2.0/m3.bin",
+})
+BLUETOOTH_FIRMWARE = frozenset({"qca/htbtfw20.tlv", "qca/htnv20.bin"})
 
 
 def unused_reference_module(path, dtb, built_in):
@@ -126,11 +132,38 @@ def inflate_ramdisk(compressed):
     return data
 
 
-def replace_modules(compressed, module_archive, release, dtb):
+def append_wifi_firmware(archive, firmware_archive, preserved, inode):
+    with tarfile.open(firmware_archive, "r:") as bundle:
+        members = bundle.getmembers()
+        paths = {member.name for member in members}
+        if len(paths) != len(members) or paths not in (WIFI_FIRMWARE, WIFI_FIRMWARE | BLUETOOTH_FIRMWARE):
+            raise ValueError("Expected the QCA6390 firmware and, optionally, its Bluetooth firmware pair")
+        for member in members:
+            path = PurePosixPath("usr/lib/firmware") / member.name
+            if not member.isfile() or not 0 < member.size <= 8 * 1024 * 1024 or str(path) in preserved:
+                raise ValueError(f"Unexpected or conflicting firmware entry: {member.name}")
+            for parent in reversed(path.parents):
+                name = parent.as_posix()
+                if name == ".":
+                    continue
+                if name in preserved and preserved[name] != 0o040000:
+                    raise ValueError(f"Firmware parent path is not a directory: {name}")
+                if name not in preserved:
+                    inode += 1
+                    add_cpio(archive, name, inode, 0o040755)
+                    preserved[name] = 0o040000
+            payload = bundle.extractfile(member).read()
+            inode += 1
+            add_cpio(archive, path.as_posix(), inode, 0o100644, payload)
+    return inode
+
+
+def replace_modules(compressed, module_archive, release, dtb, firmware_archive=None):
     import zstandard
 
     data = inflate_ramdisk(compressed)
     archive = bytearray()
+    preserved = {}
     old_module_paths = set()
     root = "usr/lib/modules"
     old_prefix = f"{root}/6.16.7"
@@ -144,6 +177,7 @@ def replace_modules(compressed, module_archive, release, dtb):
         if name.startswith("lib/modules/6.16.7"):
             raise ValueError("Reference module layout differs from the tested usr-merged initramfs")
         archive.extend(raw)
+        preserved[name] = int(raw[14:22], 16) & 0o170000
     if not old_module_paths:
         raise ValueError("Reference has no expected early 6.16.7 modules")
 
@@ -187,6 +221,10 @@ def replace_modules(compressed, module_archive, release, dtb):
         print(f"Omitting the unused reference panel module: {path}")
     if not root_present or not {"modules.dep.bin", "modules.builtin"} <= written:
         raise ValueError("Candidate archive lacks release directory or kernel module indexes")
+    if firmware_archive is not None:
+        max_inode = append_wifi_firmware(archive, firmware_archive, preserved, max_inode)
+        if len(archive) > MAX_RAMDISK_BYTES:
+            raise ValueError("Candidate initramfs exceeds staging memory limit")
     add_cpio(archive, "TRAILER!!!", max_inode + 1)
     return gzip.compress(archive, compresslevel=6, mtime=0)
 
@@ -196,6 +234,7 @@ def main():
     parser.add_argument("reference", type=Path)
     parser.add_argument("artifact_directory", type=Path)
     parser.add_argument("output", type=Path, help="A new local candidate file, never a device path")
+    parser.add_argument("--wifi-firmware", type=Path, help="Private tar archive of known-good QCA6390 firmware")
     args = parser.parse_args()
     if args.output.exists() or args.output.suffix != ".img":
         parser.error("Output must be a new local .img file")
@@ -203,7 +242,8 @@ def main():
         header, dtb, original_ramdisk, original_size = unpack_template(args.reference)
         release, kernel = verify_artifact(args.artifact_directory)
         kernel += dtb
-        ramdisk = replace_modules(original_ramdisk, args.artifact_directory / "modules.tar.zst", release, dtb)
+        ramdisk = replace_modules(original_ramdisk, args.artifact_directory / "modules.tar.zst",
+                                  release, dtb, args.wifi_firmware)
         struct.pack_into("<I", header, 8, len(kernel))
         struct.pack_into("<I", header, 16, len(ramdisk))
         if any(header[576:608]):
