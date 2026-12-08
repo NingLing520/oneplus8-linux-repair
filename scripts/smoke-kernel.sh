@@ -24,7 +24,7 @@ aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror \
     > "$scratch/initramfs.cpio.gz"
 
 timeout 210 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a57 \
-    -m 768 -smp 2 -display none -monitor none -serial stdio -no-reboot \
+    -m 768 -smp 2 -nic none -display none -monitor none -serial stdio -no-reboot \
     -kernel "$scratch/Image" -initrd "$scratch/initramfs.cpio.gz" \
     -append "console=ttyAMA0 rdinit=/init panic=1 op8_variant=$variant" \
     2>&1 | tr -d '\r' | tee "$log"
